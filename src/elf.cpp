@@ -5,6 +5,12 @@
 
 #include <cstring>
 
+#if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__riscv)
+#include <sys/auxv.h>
+
+#include <cerrno>
+#endif
+
 #include "common.hpp"
 #include "imports.hpp"
 
@@ -199,8 +205,20 @@ constexpr uint32_t kNativeRiscvCallingConvention = kNativeRiscvFloatAbi;
 #endif
 #endif
 
+#if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__riscv)
+uintptr_t cached_vdso_ehdr() noexcept {
+  static const uintptr_t ehdr = []() noexcept {
+    const int saved_errno = errno;
+    const auto value = static_cast<uintptr_t>(getauxval(AT_SYSINFO_EHDR));
+    errno = saved_errno;
+    return value;
+  }();
+  return ehdr;
+}
+#endif
+
 Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr* phdr_table,
-                                        size_t phdr_count) {
+                                        size_t phdr_count, [[maybe_unused]] bool system_image) {
   if (phdr_table == nullptr) return Error::Make(ErrorCode::kNullPointer);
   if (phdr_count == 0) return Error::Make(ErrorCode::kInvalidArgument);
   uintptr_t phdr_bytes, phdr_end;
@@ -210,8 +228,11 @@ Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr
   if (reinterpret_cast<uintptr_t>(phdr_table) % alignof(NativeElfPhdr))
     return Error::Make(ErrorCode::kInvalidArgument);
 
+  const auto anchor = compute_load_bias_anchor(load_bias, phdr_table, phdr_count, phdr_end);
+
   InspectedImage image;
   image.load_bias = load_bias;
+  image.min_vaddr = anchor.min_vaddr;
 
   // Collect PT_LOAD, PT_DYNAMIC, PT_GNU_RELRO.
   const NativeElfPhdr* dyn_phdr = nullptr;
@@ -223,22 +244,21 @@ Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr
     switch (ph.p_type) {
       case PT_LOAD: {
         if (ph.p_filesz > ph.p_memsz) return Error::Make(ErrorCode::kCorruptedElf);
-        // Validate vaddr + memsz doesn't overflow.
-        uint64_t vaddr_end64;
-        if (!safe_add64(ph.p_vaddr, ph.p_memsz, vaddr_end64))
+        if (ph.p_memsz == 0) break;
+        // Validate vaddr + memsz doesn't overflow in link-time address space.
+        uintptr_t vaddr_end;
+        if (!safe_add(static_cast<uintptr_t>(ph.p_vaddr), static_cast<uintptr_t>(ph.p_memsz),
+                      vaddr_end))
           return Error::Make(ErrorCode::kIntegerOverflow);
 
-        // Validate vaddr + load_bias doesn't overflow.
+        // Validate runtime segment bounds don't underflow or overflow.
         uintptr_t runtime_begin;
-        if (!safe_add(load_bias, static_cast<uintptr_t>(ph.p_vaddr), runtime_begin))
+        if (!anchor.resolve(static_cast<uintptr_t>(ph.p_vaddr), runtime_begin))
           return Error::Make(ErrorCode::kIntegerOverflow);
 
         uintptr_t runtime_end;
         if (!safe_add(runtime_begin, static_cast<uintptr_t>(ph.p_memsz), runtime_end))
           return Error::Make(ErrorCode::kIntegerOverflow);
-
-        // Reject zero-size segments.
-        if (runtime_begin == runtime_end) continue;
 
         image.load_segments.push_back({runtime_begin, runtime_end, ph.p_flags});
         break;
@@ -273,7 +293,8 @@ Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr
         ph.p_filesz < sizeof(NativeElfEhdr))
       continue;
     uintptr_t address;
-    if (!safe_add(load_bias, ph.p_vaddr, address)) return Error::Make(ErrorCode::kIntegerOverflow);
+    if (!image.resolve_address(static_cast<uintptr_t>(ph.p_vaddr), address))
+      return Error::Make(ErrorCode::kIntegerOverflow);
     if (!image.addr_in_load(address, sizeof(NativeElfEhdr))) continue;
     NativeElfEhdr header;
     std::memcpy(&header, reinterpret_cast<const void*>(address), sizeof(header));
@@ -311,8 +332,13 @@ Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr
     return Error::Make(ErrorCode::kCorruptedElf);
 
   // Validate and compute PT_DYNAMIC runtime range.
+  uintptr_t dyn_vaddr_end;
+  if (!safe_add(static_cast<uintptr_t>(dyn_phdr->p_vaddr),
+                static_cast<uintptr_t>(dyn_phdr->p_memsz), dyn_vaddr_end))
+    return Error::Make(ErrorCode::kIntegerOverflow);
+
   uintptr_t dyn_begin;
-  if (!safe_add(load_bias, static_cast<uintptr_t>(dyn_phdr->p_vaddr), dyn_begin))
+  if (!image.resolve_address(static_cast<uintptr_t>(dyn_phdr->p_vaddr), dyn_begin))
     return Error::Make(ErrorCode::kIntegerOverflow);
 
   uintptr_t dyn_end;
@@ -324,21 +350,30 @@ Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr
   // PT_DYNAMIC must be within a PT_LOAD segment.
   if (!image.addr_in_load(dyn_begin, dyn_size)) return Error::Make(ErrorCode::kCorruptedElf);
   bool readable_dynamic = false;
+  [[maybe_unused]] bool writable_dynamic = false;
   for (const auto& segment : image.load_segments)
     if ((segment.flags & PF_R) != 0 && dyn_begin >= segment.vaddr_begin &&
-        dyn_end <= segment.vaddr_end)
+        dyn_end <= segment.vaddr_end) {
       readable_dynamic = true;
+      if ((segment.flags & PF_W) != 0 && (dyn_phdr->p_flags & PF_W) != 0) writable_dynamic = true;
+    }
   if (!readable_dynamic) return Error::Make(ErrorCode::kOutOfBounds);
   image.dynamic = dyn_begin;
   image.dynamic_size = dyn_size;
 
   // Validate RELRO arithmetic without inferring live page permissions.
   if (relro_phdr != nullptr) {
-    uintptr_t relro_begin, relro_end;
-    if (!safe_add(load_bias, static_cast<uintptr_t>(relro_phdr->p_vaddr), relro_begin))
+    if (relro_phdr->p_filesz > relro_phdr->p_memsz) return Error::Make(ErrorCode::kCorruptedElf);
+    uintptr_t relro_vaddr_end;
+    if (!safe_add(static_cast<uintptr_t>(relro_phdr->p_vaddr),
+                  static_cast<uintptr_t>(relro_phdr->p_memsz), relro_vaddr_end))
       return Error::Make(ErrorCode::kIntegerOverflow);
-    if (!safe_add(relro_begin, static_cast<uintptr_t>(relro_phdr->p_memsz), relro_end))
-      return Error::Make(ErrorCode::kIntegerOverflow);
+    if (relro_phdr->p_memsz != 0) {
+      uintptr_t relro_begin, relro_end;
+      if (!image.resolve_address(static_cast<uintptr_t>(relro_phdr->p_vaddr), relro_begin) ||
+          !safe_add(relro_begin, static_cast<uintptr_t>(relro_phdr->p_memsz), relro_end))
+        return Error::Make(ErrorCode::kIntegerOverflow);
+    }
   }
 
   // Parse dynamic section.
@@ -355,22 +390,31 @@ Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr
   if (dinfo.has_syment && dinfo.dt_syment != sizeof(NativeElfSym))
     return Error::Make(ErrorCode::kUnsupportedFormat);
 
-  // bionic keeps relative d_ptr; glibc may adjust it. Treat DT_SYMTAB as
-  // adjusted when its raw address already lies within a runtime LOAD.
-  {
-    uintptr_t raw_symtab = static_cast<uintptr_t>(dinfo.dt_symtab);
-    image.dptr_adjusted = image.addr_in_load(raw_symtab, sizeof(NativeElfSym));
+  // Bionic, musl, RISC-V glibc, custom views and read-only PT_DYNAMIC images
+  // (including kernel vDSO and -z rodynamic) keep link-relative d_ptr values.
+  // Only non-vDSO glibc system images with a writable PT_DYNAMIC adjust them.
+  image.dptr_adjusted = false;
+#if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__riscv)
+  if (system_image && writable_dynamic && load_bias != 0) {
+    const uintptr_t vdso_ehdr = cached_vdso_ehdr();
+    const bool is_vdso = vdso_ehdr != 0 && image.addr_in_load(vdso_ehdr, sizeof(NativeElfEhdr));
+    uintptr_t raw_symtab;
+    if (!is_vdso && narrow_address(dinfo.dt_symtab, raw_symtab) &&
+        image.addr_in_load(raw_symtab, sizeof(NativeElfSym))) {
+      image.dptr_adjusted = true;
+    }
   }
+#endif
+
+  auto resolve_unadjusted_ptr = [&](uint64_t d_ptr, uintptr_t& out) noexcept -> bool {
+    uintptr_t native;
+    return narrow_address(d_ptr, native) && image.resolve_address(native, out);
+  };
 
   // Helper: resolve a d_ptr to a runtime address.
-  auto resolve_ptr = [&](uint64_t d_ptr, uintptr_t& out) -> bool {
-    uintptr_t native;
-    if (!narrow_address(d_ptr, native)) return false;
-    if (image.dptr_adjusted) {
-      out = native;
-      return true;
-    }
-    return safe_add(load_bias, native, out);
+  auto resolve_ptr = [&](uint64_t d_ptr, uintptr_t& out) noexcept -> bool {
+    if (image.dptr_adjusted) return narrow_address(d_ptr, out);
+    return resolve_unadjusted_ptr(d_ptr, out);
   };
 
   // Resolve and validate address-type tags.
@@ -441,19 +485,33 @@ Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr
   if (dinfo.has_rela != dinfo.has_relasz) image.reloc_tags_unusable = true;
   if (dinfo.has_android_rela != dinfo.has_android_relasz) image.reloc_tags_unusable = true;
   if (dinfo.has_rela && dinfo.has_relasz) {
-    if (resolve_ptr(dinfo.dt_rela, image.rela)) {
-      image.rela_size = static_cast<size_t>(dinfo.dt_relasz);
-    } else {
-      image.rela = 0;
+    uintptr_t rela_size = 0;
+    uintptr_t raw_rela = 0;
+    if (!narrow_address(dinfo.dt_relasz, rela_size) || !narrow_address(dinfo.dt_rela, raw_rela)) {
       image.reloc_tags_unusable = true;
+    } else if (rela_size != 0 || raw_rela != 0) {
+      if (resolve_ptr(dinfo.dt_rela, image.rela)) {
+        image.rela_size = static_cast<size_t>(rela_size);
+      } else {
+        image.rela = 0;
+        image.reloc_tags_unusable = true;
+      }
     }
   }
   if (dinfo.has_android_rela && dinfo.has_android_relasz) {
-    if (resolve_ptr(dinfo.dt_android_rela, image.android_rela)) {
-      image.android_rela_size = static_cast<size_t>(dinfo.dt_android_relasz);
-    } else {
-      image.android_rela = 0;
+    // Unlike standard ELF d_ptr tags, glibc never adjusts DT_ANDROID_*.
+    uintptr_t android_size = 0;
+    uintptr_t raw_android = 0;
+    if (!narrow_address(dinfo.dt_android_relasz, android_size) ||
+        !narrow_address(dinfo.dt_android_rela, raw_android)) {
       image.reloc_tags_unusable = true;
+    } else if (android_size != 0 || raw_android != 0) {
+      if (resolve_unadjusted_ptr(dinfo.dt_android_rela, image.android_rela)) {
+        image.android_rela_size = static_cast<size_t>(android_size);
+      } else {
+        image.android_rela = 0;
+        image.reloc_tags_unusable = true;
+      }
     }
   }
 

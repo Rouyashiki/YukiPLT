@@ -823,7 +823,8 @@ HookResult hook_batch_impl(const ImageView& image, const HookRequest* reqs, size
 
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
     try {
-      auto insp = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count);
+      auto insp = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                  live.instance_token == 0);
       if (!insp) return {insp.error(), detail_api::make(detail_api::invalid())};
       if (is_own_image(insp.value())) {
         detail::note_cause(ErrorCause::kOwnImage, cause);
@@ -897,7 +898,8 @@ HookResult hook_imports_impl(const ImageView& image, const char* expected_path,
   if (outputs) return fail(outputs);
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
     try {
-      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count);
+      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                       live.instance_token == 0);
       if (!inspected) return fail(inspected.error());
       if (is_own_image(inspected.value()))
         return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
@@ -978,7 +980,8 @@ HookResult hook_functions_impl(const ImageView& image, const char* expected_path
   if (outputs) return fail(outputs);
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
     try {
-      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count);
+      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                       live.instance_token == 0);
       if (!inspected) return fail(inspected.error());
       if (is_own_image(inspected.value()))
         return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
@@ -1534,7 +1537,8 @@ Result<Snapshot> inspect_metadata(const ImageView& image, Collect collect_metada
   // loader callback for system images. Publish only a complete owning result.
   auto collect = [&](const ImageView& live) -> Result<Snapshot> {
     try {
-      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count);
+      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                       live.instance_token == 0);
       if (!inspected) return inspected.error();
       if constexpr (std::is_invocable_v<Collect, const InspectedImage&, detail::CauseContext*>)
         return collect_metadata(inspected.value(), cause);

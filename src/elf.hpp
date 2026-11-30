@@ -24,6 +24,7 @@ struct LoadSegment {
 /// All ranges have been validated: no overflow, within PT_LOAD bounds.
 struct InspectedImage {
   uintptr_t load_bias = 0;
+  uintptr_t min_vaddr = 0;
 
   /// PT_LOAD segments, sorted by vaddr_begin.
   SmallVec<LoadSegment> load_segments;
@@ -73,6 +74,11 @@ struct InspectedImage {
 
   // --- Query methods ---
 
+  /// Resolve an ELF virtual address to a runtime address without arbitrary wrap.
+  [[nodiscard]] bool resolve_address(uintptr_t vaddr, uintptr_t& out) const noexcept {
+    return resolve_vaddr(load_bias, min_vaddr, vaddr, out);
+  }
+
   /// Returns true if [addr, addr + size) falls entirely within a PT_LOAD segment.
   [[nodiscard]] bool addr_in_load(uintptr_t addr, size_t size) const noexcept;
 
@@ -83,10 +89,66 @@ struct InspectedImage {
   [[nodiscard]] bool addr_in_writable_load(uintptr_t addr, size_t size) const noexcept;
 };
 
+struct LoadBiasAnchor {
+  uintptr_t load_bias = 0;
+  uintptr_t min_vaddr = 0;
+  bool allow_downward = true;
+
+  [[nodiscard]] bool resolve(uintptr_t vaddr, uintptr_t& out) const noexcept {
+    return allow_downward ? resolve_vaddr(load_bias, min_vaddr, vaddr, out)
+                          : safe_add(load_bias, vaddr, out);
+  }
+};
+
+// Anchor downward load_bias + min_vaddr wrap only when a valid readable
+// file-backed PT_LOAD segment of the relocated image contains [phdr_table, phdr_end).
+[[nodiscard]] inline LoadBiasAnchor compute_load_bias_anchor(uintptr_t load_bias,
+                                                             const NativeElfPhdr* phdr_table,
+                                                             size_t phdr_count,
+                                                             uintptr_t phdr_end) noexcept {
+  LoadBiasAnchor anchor{load_bias, 0, true};
+  bool have_min_vaddr = false;
+  for (size_t i = 0; i < phdr_count; ++i) {
+    const auto& ph = phdr_table[i];
+    if (ph.p_type != PT_LOAD || ph.p_memsz == 0 || ph.p_filesz > ph.p_memsz) continue;
+    const auto seg_vaddr = static_cast<uintptr_t>(ph.p_vaddr);
+    const auto seg_memsz = static_cast<uintptr_t>(ph.p_memsz);
+    uintptr_t vaddr_end;
+    if (!safe_add(seg_vaddr, seg_memsz, vaddr_end)) continue;
+    if (!have_min_vaddr || seg_vaddr < anchor.min_vaddr) {
+      anchor.min_vaddr = seg_vaddr;
+      have_min_vaddr = true;
+    }
+  }
+  uintptr_t base0;
+  if (safe_add(load_bias, anchor.min_vaddr, base0)) return anchor;
+  const auto table_begin = reinterpret_cast<uintptr_t>(phdr_table);
+  anchor.allow_downward = false;
+  for (size_t i = 0; i < phdr_count; ++i) {
+    const auto& ph = phdr_table[i];
+    if (ph.p_type != PT_LOAD || ph.p_filesz == 0 || (ph.p_flags & PF_R) == 0 ||
+        ph.p_filesz > ph.p_memsz)
+      continue;
+    const auto seg_vaddr = static_cast<uintptr_t>(ph.p_vaddr);
+    const auto seg_filesz = static_cast<uintptr_t>(ph.p_filesz);
+    const auto seg_memsz = static_cast<uintptr_t>(ph.p_memsz);
+    uintptr_t vaddr_end, begin, file_end, end;
+    if (!safe_add(seg_vaddr, seg_memsz, vaddr_end) ||
+        !resolve_vaddr(load_bias, anchor.min_vaddr, seg_vaddr, begin) ||
+        !safe_add(begin, seg_filesz, file_end) || !safe_add(begin, seg_memsz, end))
+      continue;
+    if (table_begin >= begin && phdr_end <= file_end) {
+      anchor.allow_downward = true;
+      break;
+    }
+  }
+  return anchor;
+}
+
 // Inspect bounded native ELF metadata. The caller keeps the mapping and
 // program-header table valid throughout the call.
 Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr* phdr_table,
-                                        size_t phdr_count);
+                                        size_t phdr_count, bool system_image = false);
 
 /// Compute the GNU hash of a symbol name (dl_new_hash).
 uint32_t gnu_hash_value(const char* name) noexcept;

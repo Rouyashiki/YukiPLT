@@ -102,67 +102,6 @@ ImportSelector exact_selector(const VersionedImport& chosen) noexcept {
   result.relocation_index = chosen.import.relocation_index;
   return result;
 }
-#if defined(__linux__) || defined(__ANDROID__)
-// Older x86 kernels link vDSO at a high virtual address, then map it lower.
-// dlpi_addr represents a negative displacement modulo ElfW(Addr). Anchor this
-// kernel-owned image with AT_SYSINFO_EHDR, without allowing arbitrary wrapped
-// arithmetic in custom images or in transaction paths.
-Result<bool> system_contains_address(const ImageView& view, uintptr_t address) {
-  auto ordinary = detail::image_contains_address(view, address);
-  if (ordinary || ordinary.error().code != ErrorCode::kIntegerOverflow) return ordinary;
-#if defined(AT_SYSINFO_EHDR)
-  const uintptr_t base = getauxval(AT_SYSINFO_EHDR);
-  if (base == 0) return ordinary;
-  // The auxiliary vector supplies a readable, process-lifetime ELF header.
-  // Offsets inside that header remain untrusted.
-  NativeElfEhdr header;
-  std::memcpy(&header, reinterpret_cast<const void*>(base), sizeof(header));
-  uintptr_t phdr_address;
-  if (std::memcmp(header.e_ident, "\177ELF", 4) != 0 ||
-      header.e_ident[EI_CLASS] != YUKIPLT_ELF_CLASS || header.e_ident[EI_DATA] != ELFDATA2LSB ||
-      header.e_machine != kNativeMachine || header.e_type != ET_DYN ||
-      header.e_phentsize != sizeof(NativeElfPhdr) || header.e_phnum != view.phdr_count ||
-      !detail::safe_add(base, header.e_phoff, phdr_address) ||
-      phdr_address != reinterpret_cast<uintptr_t>(view.phdr_table))
-    return ordinary;
-  const NativeElfPhdr* anchor = nullptr;
-  for (size_t i = 0; i < view.phdr_count; ++i) {
-    const auto& ph = view.phdr_table[i];
-    if (ph.p_type == PT_LOAD && ph.p_offset == 0 && (ph.p_flags & PF_R) &&
-        ph.p_filesz >= sizeof(NativeElfEhdr)) {
-      if (anchor) return Error::Make(ErrorCode::kCorruptedElf);
-      anchor = &ph;
-    }
-  }
-  if (!anchor || static_cast<NativeElfAddr>(base - anchor->p_vaddr) != view.load_bias)
-    return ordinary;
-  bool found = false;
-  for (size_t i = 0; i < view.phdr_count; ++i) {
-    const auto& ph = view.phdr_table[i];
-    if (ph.p_type != PT_LOAD) continue;
-    if (ph.p_filesz > ph.p_memsz) return Error::Make(ErrorCode::kCorruptedElf);
-    uintptr_t virtual_end;
-    if (!detail::safe_add(ph.p_vaddr, ph.p_memsz, virtual_end))
-      return Error::Make(ErrorCode::kIntegerOverflow);
-    uintptr_t begin;
-    if (ph.p_vaddr >= anchor->p_vaddr) {
-      if (!detail::safe_add(base, ph.p_vaddr - anchor->p_vaddr, begin))
-        return Error::Make(ErrorCode::kIntegerOverflow);
-    } else {
-      const uintptr_t delta = anchor->p_vaddr - ph.p_vaddr;
-      if (delta > base) return Error::Make(ErrorCode::kIntegerOverflow);
-      begin = base - delta;
-    }
-    uintptr_t end;
-    if (!detail::safe_add(begin, ph.p_memsz, end)) return Error::Make(ErrorCode::kIntegerOverflow);
-    if (address >= begin && address < end) found = true;
-  }
-  return found;
-#else
-  return ordinary;
-#endif
-}
-#endif
 }  // namespace
 
 Result<std::vector<NamedImage>> find_images(const ImageSelector& selector) {
@@ -250,7 +189,7 @@ Result<NamedImage> find_image_containing(const void* address) {
         try {
           ImageView view{static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr, info->dlpi_phnum,
                          0};
-          auto contains = system_contains_address(view, c.address);
+          auto contains = detail::image_contains_address(view, c.address);
           if (!contains) {
             c.error = contains.error();
             return 1;
@@ -282,17 +221,29 @@ Result<bool> image_contains_address(const ImageView& image, uintptr_t address) {
   // Some Android enumerators include an empty bookkeeping entry. It has no
   // LOAD intervals and cannot contain an address; keep enumerating real images.
   if (image.phdr_count == 0) return false;
-  if (!image.phdr_table) return Error::Make(ErrorCode::kInvalidArgument);
+  if (!image.phdr_table ||
+      reinterpret_cast<uintptr_t>(image.phdr_table) % alignof(NativeElfPhdr) != 0)
+    return Error::Make(ErrorCode::kInvalidArgument);
+  uintptr_t phdr_bytes, phdr_end;
+  if (!safe_mul(image.phdr_count, sizeof(NativeElfPhdr), phdr_bytes) ||
+      !safe_add(reinterpret_cast<uintptr_t>(image.phdr_table), phdr_bytes, phdr_end))
+    return Error::Make(ErrorCode::kIntegerOverflow);
+
+  const auto anchor =
+      compute_load_bias_anchor(image.load_bias, image.phdr_table, image.phdr_count, phdr_end);
   bool found = false;
   for (size_t i = 0; i < image.phdr_count; ++i) {
     const auto& ph = image.phdr_table[i];
     if (ph.p_type != PT_LOAD) continue;
     if (ph.p_filesz > ph.p_memsz) return Error::Make(ErrorCode::kCorruptedElf);
-    const uintptr_t max = std::numeric_limits<uintptr_t>::max();
-    if (ph.p_vaddr > max - image.load_bias) return Error::Make(ErrorCode::kIntegerOverflow);
-    const uintptr_t begin = image.load_bias + static_cast<uintptr_t>(ph.p_vaddr);
-    if (ph.p_memsz > max - begin) return Error::Make(ErrorCode::kIntegerOverflow);
-    if (address >= begin && address - begin < ph.p_memsz) found = true;
+    if (ph.p_memsz == 0) continue;
+    const auto seg_vaddr = static_cast<uintptr_t>(ph.p_vaddr);
+    const auto seg_memsz = static_cast<uintptr_t>(ph.p_memsz);
+    uintptr_t vaddr_end, begin, end;
+    if (!safe_add(seg_vaddr, seg_memsz, vaddr_end) || !anchor.resolve(seg_vaddr, begin) ||
+        !safe_add(begin, seg_memsz, end))
+      return Error::Make(ErrorCode::kIntegerOverflow);
+    if (address >= begin && address < end) found = true;
   }
   return found;
 }

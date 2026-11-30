@@ -88,11 +88,6 @@ inline bool safe_add(uintptr_t a, uintptr_t b, uintptr_t& result) noexcept {
   return result >= a;
 }
 
-inline bool safe_add64(uint64_t a, uint64_t b, uint64_t& result) noexcept {
-  result = a + b;
-  return result >= a;
-}
-
 inline bool safe_mul(uintptr_t a, uintptr_t b, uintptr_t& result) noexcept {
   if (b != 0 && a > std::numeric_limits<uintptr_t>::max() / b) return false;
   result = a * b;
@@ -102,6 +97,18 @@ inline bool safe_mul(uintptr_t a, uintptr_t b, uintptr_t& result) noexcept {
 inline bool narrow_address(uint64_t value, uintptr_t& result) noexcept {
   if (value > std::numeric_limits<uintptr_t>::max()) return false;
   result = static_cast<uintptr_t>(value);
+  return true;
+}
+
+/// Resolve an ELF link-time virtual address against `load_bias` anchored at
+/// `min_vaddr`, rejecting true underflow below 0 or overflow above UINTPTR_MAX.
+inline bool resolve_vaddr(uintptr_t load_bias, uintptr_t min_vaddr, uintptr_t vaddr,
+                          uintptr_t& result) noexcept {
+  const uintptr_t base0 = load_bias + min_vaddr;
+  if (vaddr >= min_vaddr) return safe_add(base0, vaddr - min_vaddr, result);
+  const uintptr_t below = min_vaddr - vaddr;
+  if (below > base0) return false;
+  result = base0 - below;
   return true;
 }
 

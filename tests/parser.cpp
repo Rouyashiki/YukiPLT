@@ -2,6 +2,7 @@
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 
 #include <array>
 #include <cerrno>
@@ -19,6 +20,7 @@
 #include "memory.hpp"
 #include "overrides.hpp"
 #include "registry.hpp"
+#include "system_images.hpp"
 #include "versioned_elf.hpp"
 #include "yukiplt.h"
 #include "yukiplt.hpp"
@@ -28,6 +30,30 @@ template <typename T>
 yukiplt::ErrorCode result_code(const yukiplt::Result<T>& result) {
   return result ? yukiplt::ErrorCode::kSuccess : result.error().code;
 }
+
+struct ScopedUntaggedMapping {
+  uint8_t* data = nullptr;
+  size_t size = 0;
+
+  explicit ScopedUntaggedMapping(size_t bytes) : size(bytes) {
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) data = static_cast<uint8_t*>(p);
+  }
+  ~ScopedUntaggedMapping() {
+    if (data != nullptr) munmap(data, size);
+  }
+  ScopedUntaggedMapping(const ScopedUntaggedMapping&) = delete;
+  ScopedUntaggedMapping& operator=(const ScopedUntaggedMapping&) = delete;
+};
+
+struct ScopedSystemIterator {
+  explicit ScopedSystemIterator(yukiplt::detail::SystemIterator it) noexcept {
+    yukiplt::detail::set_system_iterator(it);
+  }
+  ~ScopedSystemIterator() { yukiplt::detail::set_system_iterator(nullptr); }
+  ScopedSystemIterator(const ScopedSystemIterator&) = delete;
+  ScopedSystemIterator& operator=(const ScopedSystemIterator&) = delete;
+};
 }  // namespace
 
 namespace elf_inspector_checks {
@@ -121,6 +147,491 @@ TEST(ElfInspector, MissingDtNull) {
 
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code, ErrorCode::kCorruptedElf);
+}
+
+TEST(ElfInspector, SupportsAnchoredDownwardLoadBiasAndRejectsUnanchoredWrap) {
+  VersionedElf v;
+  const uintptr_t runtime_base = v.image.load_bias();
+  const uintptr_t link_base =
+      (std::numeric_limits<uintptr_t>::max() - v.image.buffer.size() - 0x1000) & ~uintptr_t{0xfff};
+  ASSERT_GT(link_base, runtime_base);
+  const uintptr_t neg_bias = static_cast<uintptr_t>(runtime_base - link_base);
+
+  for (size_t i = 0; i < v.image.phdr_count; ++i) {
+    auto ph = v.get<yukiplt::NativeElfPhdr>(i * sizeof(yukiplt::NativeElfPhdr));
+    ph.p_vaddr = static_cast<yukiplt::NativeElfAddr>(ph.p_vaddr + link_base);
+    ph.p_paddr = ph.p_vaddr;
+    v.put(i * sizeof(yukiplt::NativeElfPhdr), ph);
+  }
+  size_t jmprel_off = 0;
+  for (size_t offset = v.dynamic;; offset += sizeof(yukiplt::NativeElfDyn)) {
+    auto tag = v.get<yukiplt::NativeElfDyn>(offset);
+    if (tag.d_tag == DT_NULL) break;
+    if (tag.d_tag == DT_JMPREL) jmprel_off = static_cast<size_t>(tag.d_un.d_ptr);
+    if (tag.d_tag == DT_SYMTAB || tag.d_tag == DT_STRTAB || tag.d_tag == DT_GNU_HASH ||
+        tag.d_tag == DT_HASH || tag.d_tag == DT_JMPREL || tag.d_tag == DT_VERSYM ||
+        tag.d_tag == DT_VERNEED) {
+      tag.d_un.d_val += link_base;
+      v.put(offset, tag);
+    }
+  }
+  ASSERT_NE(jmprel_off, 0u);
+  for (size_t i = 0; i < 2; ++i) {
+    const size_t rel_off = jmprel_off + i * sizeof(yukiplt::NativeElfRelocation);
+    auto rel = v.get<yukiplt::NativeElfRelocation>(rel_off);
+    rel.r_offset = static_cast<yukiplt::NativeElfAddr>(rel.r_offset + link_base);
+    v.put(rel_off, rel);
+  }
+
+  const ImageView anchored{neg_bias, v.image.phdr_table(), v.image.phdr_count, 9};
+  auto contains_hit = image_contains_address(anchored, runtime_base + v.image.got_offset);
+  ASSERT_TRUE(contains_hit);
+  EXPECT_TRUE(contains_hit.value());
+  auto contains_miss = image_contains_address(anchored, runtime_base - 1);
+  ASSERT_TRUE(contains_miss);
+  EXPECT_FALSE(contains_miss.value());
+
+  const ImageView unaligned{
+      neg_bias, reinterpret_cast<const yukiplt::NativeElfPhdr*>(runtime_base + 1), 1, 9};
+  EXPECT_EQ(result_code(image_contains_address(unaligned, runtime_base)),
+            ErrorCode::kInvalidArgument);
+
+  std::vector<yukiplt::NativeElfPhdr> external_phdrs(v.image.phdr_table(),
+                                                     v.image.phdr_table() + v.image.phdr_count);
+  const ImageView unanchored{neg_bias, external_phdrs.data(), external_phdrs.size(), 9};
+  EXPECT_EQ(result_code(image_contains_address(unanchored, runtime_base + v.image.got_offset)),
+            ErrorCode::kIntegerOverflow);
+  EXPECT_EQ(
+      result_code(inspect(unanchored.load_bias, unanchored.phdr_table, unanchored.phdr_count)),
+      ErrorCode::kIntegerOverflow);
+
+  yukiplt::NativeElfPhdr dyn_dup{};
+  dyn_dup.p_type = PT_DYNAMIC;
+  const std::array<yukiplt::NativeElfPhdr, 3> wrap_first = {external_phdrs[0], dyn_dup, dyn_dup};
+  EXPECT_EQ(result_code(inspect(neg_bias, wrap_first.data(), wrap_first.size())),
+            ErrorCode::kIntegerOverflow);
+  const std::array<yukiplt::NativeElfPhdr, 3> dup_first = {dyn_dup, dyn_dup, external_phdrs[0]};
+  EXPECT_EQ(result_code(inspect(neg_bias, dup_first.data(), dup_first.size())),
+            ErrorCode::kCorruptedElf);
+
+  // A pure .bss segment (p_filesz == 0) cannot anchor an in-image PHDR table.
+  auto bss_ph = v.get<yukiplt::NativeElfPhdr>(0);
+  const auto saved_filesz = bss_ph.p_filesz;
+  bss_ph.p_filesz = 0;
+  v.put(0, bss_ph);
+  EXPECT_EQ(result_code(image_contains_address(anchored, runtime_base + v.image.got_offset)),
+            ErrorCode::kIntegerOverflow);
+  EXPECT_EQ(result_code(inspect(anchored.load_bias, anchored.phdr_table, anchored.phdr_count)),
+            ErrorCode::kIntegerOverflow);
+  bss_ph.p_filesz = saved_filesz;
+  v.put(0, bss_ph);
+
+  // Place expanded PHDR tables inside the anchored PT_LOAD to test multi-entry edge cases.
+  const size_t extra_phdr_off = (v.image.buffer.size() + 15) & ~size_t{15};
+  v.image.buffer.resize(extra_phdr_off + 8 * sizeof(yukiplt::NativeElfPhdr), 0);
+  const uintptr_t expanded_base = v.image.load_bias();
+  const uintptr_t expanded_bias = static_cast<uintptr_t>(expanded_base - link_base);
+  auto expanded_load = v.get<yukiplt::NativeElfPhdr>(0);
+  expanded_load.p_filesz = expanded_load.p_memsz = v.image.buffer.size();
+  v.put(0, expanded_load);
+  const auto* in_image_extra =
+      reinterpret_cast<const yukiplt::NativeElfPhdr*>(v.image.buffer.data() + extra_phdr_off);
+
+  // Corrupt trailing PT_LOAD (p_filesz > p_memsz) must not pollute min_vaddr and
+  // flip its own CorruptedElf into an earlier IntegerOverflow on ph[0].
+  yukiplt::NativeElfPhdr corrupt_tail{};
+  corrupt_tail.p_type = PT_LOAD;
+  corrupt_tail.p_flags = PF_R | PF_W;
+  corrupt_tail.p_vaddr = 0;
+  corrupt_tail.p_filesz = 0x2000;
+  corrupt_tail.p_memsz = 0x1000;
+  v.put(extra_phdr_off, expanded_load);
+  v.put(extra_phdr_off + sizeof(yukiplt::NativeElfPhdr),
+        v.get<yukiplt::NativeElfPhdr>(sizeof(yukiplt::NativeElfPhdr)));
+  v.put(extra_phdr_off + 2 * sizeof(yukiplt::NativeElfPhdr), corrupt_tail);
+  const ImageView tail_corrupt_view{expanded_bias, in_image_extra, 3, 9};
+  EXPECT_EQ(result_code(image_contains_address(tail_corrupt_view, expanded_base)),
+            ErrorCode::kCorruptedElf);
+  EXPECT_EQ(result_code(inspect(expanded_bias, in_image_extra, 3)), ErrorCode::kCorruptedElf);
+
+  // Zero-length PT_LOAD and PT_GNU_RELRO placeholders at p_vaddr = 0 must be ignored.
+  yukiplt::NativeElfPhdr empty_load{};
+  empty_load.p_type = PT_LOAD;
+  yukiplt::NativeElfPhdr empty_relro{};
+  empty_relro.p_type = PT_GNU_RELRO;
+  v.put(extra_phdr_off + 2 * sizeof(yukiplt::NativeElfPhdr), empty_load);
+  v.put(extra_phdr_off + 3 * sizeof(yukiplt::NativeElfPhdr), empty_relro);
+  const ImageView empty_seg_view{expanded_bias, in_image_extra, 4, 9};
+  auto empty_seg_contains =
+      image_contains_address(empty_seg_view, expanded_base + v.image.got_offset);
+  ASSERT_TRUE(empty_seg_contains);
+  EXPECT_TRUE(empty_seg_contains.value());
+  EXPECT_TRUE(inspect(expanded_bias, in_image_extra, 4).has_value());
+
+  const ImageView anchored_expanded{expanded_bias, v.image.phdr_table(), v.image.phdr_count, 9};
+
+  auto corrupt_high = ElfBuilder()
+                          .set_load_vaddr(std::numeric_limits<uintptr_t>::max() - 0x10000)
+                          .add_symbol("f", 1)
+                          .add_jump_slot(1)
+                          .build();
+  const ImageView corrupt_view{corrupt_high.load_bias(), corrupt_high.phdr_table(),
+                               corrupt_high.phdr_count, 10};
+  EXPECT_EQ(result_code(image_contains_address(corrupt_view, corrupt_high.load_bias())),
+            ErrorCode::kIntegerOverflow);
+  EXPECT_EQ(result_code(
+                inspect(corrupt_view.load_bias, corrupt_view.phdr_table, corrupt_view.phdr_count)),
+            ErrorCode::kIntegerOverflow);
+
+  auto imports = inspect_versioned_imports(anchored_expanded);
+  ASSERT_TRUE(imports);
+  ASSERT_EQ(imports.value().imports.size(), 2u);
+  EXPECT_EQ(imports.value().imports[0].import.slot_address, expanded_base + v.image.got_offset);
+  EXPECT_EQ(imports.value().imports[0].version.name, "VERSION_1");
+  EXPECT_EQ(imports.value().imports[1].version.name, "VERSION_2");
+
+  auto funcs = inspect_function_imports(anchored_expanded, kSourceJmprel);
+  ASSERT_TRUE(funcs);
+  EXPECT_EQ(funcs.value().imports.size(), 2u);
+
+  auto underflow = v.get<yukiplt::NativeElfRelocation>(jmprel_off);
+  underflow.r_offset = 0;
+  v.put(jmprel_off, underflow);
+  EXPECT_EQ(result_code(inspect_imports(anchored_expanded)), ErrorCode::kIntegerOverflow);
+}
+
+TEST(ElfInspector, SupportsOverlappingDownwardLoadBiasAcrossHeadersVersionsAndSources) {
+  VersionedElf vdef(/*definition=*/true);
+  vdef.image.buffer.resize(0x4000, 0);
+  auto load0 = vdef.get<yukiplt::NativeElfPhdr>(0);
+  load0.p_filesz = load0.p_memsz = vdef.image.buffer.size();
+  vdef.put(0, load0);
+
+  const uintptr_t runtime_base = vdef.image.load_bias();
+  const uintptr_t link_base = runtime_base + 0x1000;
+  const uintptr_t neg_bias = static_cast<uintptr_t>(runtime_base - link_base);
+
+  for (size_t i = 0; i < vdef.image.phdr_count; ++i) {
+    auto ph = vdef.get<yukiplt::NativeElfPhdr>(i * sizeof(yukiplt::NativeElfPhdr));
+    ph.p_vaddr = static_cast<yukiplt::NativeElfAddr>(ph.p_vaddr + link_base);
+    ph.p_paddr = ph.p_vaddr;
+    vdef.put(i * sizeof(yukiplt::NativeElfPhdr), ph);
+  }
+  size_t jmprel_off = 0;
+  for (size_t offset = vdef.dynamic;; offset += sizeof(yukiplt::NativeElfDyn)) {
+    auto tag = vdef.get<yukiplt::NativeElfDyn>(offset);
+    if (tag.d_tag == DT_NULL) break;
+    if (tag.d_tag == DT_JMPREL) jmprel_off = static_cast<size_t>(tag.d_un.d_ptr);
+    if (tag.d_tag == DT_SYMTAB || tag.d_tag == DT_STRTAB || tag.d_tag == DT_GNU_HASH ||
+        tag.d_tag == DT_HASH || tag.d_tag == DT_JMPREL || tag.d_tag == DT_VERSYM ||
+        tag.d_tag == DT_VERDEF) {
+      tag.d_un.d_val += link_base;
+      vdef.put(offset, tag);
+    }
+  }
+  ASSERT_NE(jmprel_off, 0u);
+  for (size_t i = 0; i < 2; ++i) {
+    const size_t rel_off = jmprel_off + i * sizeof(yukiplt::NativeElfRelocation);
+    auto rel = vdef.get<yukiplt::NativeElfRelocation>(rel_off);
+    rel.r_offset = static_cast<yukiplt::NativeElfAddr>(rel.r_offset + link_base);
+    vdef.put(rel_off, rel);
+  }
+
+  const ImageView custom_overlap{neg_bias, vdef.image.phdr_table(), vdef.image.phdr_count, 11};
+  auto custom_inspected = inspect(custom_overlap.load_bias, custom_overlap.phdr_table,
+                                  custom_overlap.phdr_count, /*system_image=*/false);
+  ASSERT_TRUE(custom_inspected);
+  EXPECT_FALSE(custom_inspected.value().dptr_adjusted);
+  EXPECT_EQ(custom_inspected.value().symtab, runtime_base + vdef.symtab);
+
+  auto def_imports = inspect_versioned_imports(custom_overlap);
+  ASSERT_TRUE(def_imports);
+  ASSERT_EQ(def_imports.value().imports.size(), 2u);
+  EXPECT_EQ(def_imports.value().imports[0].import.slot_address,
+            runtime_base + vdef.image.got_offset);
+  EXPECT_EQ(def_imports.value().imports[0].version.name, "VERSION_1");
+  EXPECT_EQ(def_imports.value().imports[1].version.name, "VERSION_2");
+
+  // Read-only PT_LOAD (e.g. kernel vDSO) or read-only PT_DYNAMIC inside a writable
+  // PT_LOAD (e.g. -z rodynamic --no-rosegment) never has adjusted d_ptr.
+  auto ro_ph = vdef.get<yukiplt::NativeElfPhdr>(0);
+  ro_ph.p_flags = PF_R;
+  vdef.put(0, ro_ph);
+  auto ro_system = inspect(neg_bias, vdef.image.phdr_table(), vdef.image.phdr_count,
+                           /*system_image=*/true);
+  ASSERT_TRUE(ro_system);
+  EXPECT_FALSE(ro_system.value().dptr_adjusted);
+  EXPECT_EQ(ro_system.value().symtab, runtime_base + vdef.symtab);
+  ro_ph.p_flags = PF_R | PF_W;
+  vdef.put(0, ro_ph);
+
+  auto ro_dyn = vdef.get<yukiplt::NativeElfPhdr>(sizeof(yukiplt::NativeElfPhdr));
+  ro_dyn.p_flags = PF_R;
+  vdef.put(sizeof(yukiplt::NativeElfPhdr), ro_dyn);
+  auto rodynamic_system = inspect(neg_bias, vdef.image.phdr_table(), vdef.image.phdr_count,
+                                  /*system_image=*/true);
+  ASSERT_TRUE(rodynamic_system);
+  EXPECT_FALSE(rodynamic_system.value().dptr_adjusted);
+  EXPECT_EQ(rodynamic_system.value().symtab, runtime_base + vdef.symtab);
+  ro_dyn.p_flags = PF_R | PF_W;
+  vdef.put(sizeof(yukiplt::NativeElfPhdr), ro_dyn);
+
+#if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__riscv)
+  for (size_t offset = vdef.dynamic;; offset += sizeof(yukiplt::NativeElfDyn)) {
+    auto tag = vdef.get<yukiplt::NativeElfDyn>(offset);
+    if (tag.d_tag == DT_NULL) break;
+    if (tag.d_tag == DT_SYMTAB || tag.d_tag == DT_STRTAB || tag.d_tag == DT_GNU_HASH ||
+        tag.d_tag == DT_HASH || tag.d_tag == DT_JMPREL || tag.d_tag == DT_VERSYM) {
+      tag.d_un.d_val =
+          static_cast<yukiplt::NativeElfAddr>(tag.d_un.d_val - link_base + runtime_base);
+      vdef.put(offset, tag);
+    }
+  }
+  auto glibc_system = inspect(neg_bias, vdef.image.phdr_table(), vdef.image.phdr_count,
+                              /*system_image=*/true);
+  ASSERT_TRUE(glibc_system);
+  EXPECT_TRUE(glibc_system.value().dptr_adjusted);
+  auto glibc_versions = snapshot_versioned_imports(glibc_system.value());
+  ASSERT_TRUE(glibc_versions);
+  ASSERT_EQ(glibc_versions.value().imports.size(), 2u);
+  EXPECT_EQ(glibc_versions.value().imports[0].import.slot_address,
+            runtime_base + vdef.image.got_offset);
+  EXPECT_EQ(glibc_versions.value().imports[0].version.name, "VERSION_1");
+  EXPECT_EQ(glibc_versions.value().imports[1].version.name, "VERSION_2");
+
+  // Malformed DT_PLTREL + out-of-bounds DT_PLTRELSZ on an adjusted image must keep
+  // reporting UnsupportedFormat rather than flipping dptr_adjusted to false.
+  vdef.change_tag(DT_PLTREL, DT_PLTREL, kDtForeignRel);
+  vdef.change_tag(DT_PLTRELSZ, DT_PLTRELSZ, 0x100000);
+  EXPECT_EQ(result_code(inspect(neg_bias, vdef.image.phdr_table(), vdef.image.phdr_count,
+                                /*system_image=*/true)),
+            ErrorCode::kUnsupportedFormat);
+#endif
+
+  // Use an untagged anonymous mapping so AArch64 HWASan heap tags never set bit 63
+  // on link-time APS2 offsets.
+  constexpr uint32_t kFnReloc =
+      YUKIPLT_HAS_GLOB_DAT ? YUKIPLT_RELOC_GLOB_DAT : YUKIPLT_RELOC_JUMP_SLOT;
+  auto multi_built = ElfBuilder()
+                         .with_elf_header()
+                         .set_relro(true)
+                         .add_symbol("plt_fn", 1)
+                         .set_symbol_undefined(1)
+                         .add_jump_slot(1)
+                         .add_symbol("dyn_fn", 2)
+                         .set_symbol_undefined(2)
+                         .add_rela(2, kFnReloc)
+                         .add_symbol("aps_fn", 3)
+                         .set_symbol_undefined(3)
+                         .set_android_rela(std::vector<uint8_t>(64, 0), 1)
+                         .build();
+  ScopedUntaggedMapping multi_map(0x4000);
+  ASSERT_NE(multi_map.data, nullptr);
+  ASSERT_LE(multi_built.buffer.size(), multi_map.size);
+  std::memcpy(multi_map.data, multi_built.buffer.data(), multi_built.buffer.size());
+
+  const uintptr_t m_runtime = reinterpret_cast<uintptr_t>(multi_map.data);
+  const uintptr_t m_link = m_runtime + 0x1000;
+  const uintptr_t m_bias = static_cast<uintptr_t>(m_runtime - m_link);
+
+  auto* m_phdrs =
+      reinterpret_cast<yukiplt::NativeElfPhdr*>(multi_map.data + multi_built.phdr_offset);
+  size_t m_dyn_off = 0;
+  for (size_t i = 0; i < multi_built.phdr_count; ++i) {
+    if (m_phdrs[i].p_type == PT_LOAD || m_phdrs[i].p_type == PT_GNU_RELRO) {
+      m_phdrs[i].p_filesz = m_phdrs[i].p_memsz = multi_map.size;
+    }
+    if (m_phdrs[i].p_type == PT_DYNAMIC) m_dyn_off = static_cast<size_t>(m_phdrs[i].p_offset);
+    m_phdrs[i].p_vaddr = static_cast<yukiplt::NativeElfAddr>(m_phdrs[i].p_vaddr + m_link);
+    m_phdrs[i].p_paddr = m_phdrs[i].p_vaddr;
+  }
+  ASSERT_NE(m_dyn_off, 0u);
+
+  size_t m_jmprel_off = 0;
+  size_t m_rela_off = 0;
+  size_t m_aps_off = 0;
+  size_t m_relasz_dyn_off = 0;
+  size_t m_rela_dyn_off = 0;
+  size_t m_apssz_dyn_off = 0;
+  size_t m_aps_dyn_off = 0;
+  for (size_t offset = m_dyn_off;; offset += sizeof(yukiplt::NativeElfDyn)) {
+    yukiplt::NativeElfDyn tag;
+    std::memcpy(&tag, multi_map.data + offset, sizeof(tag));
+    if (tag.d_tag == DT_NULL) break;
+    if (tag.d_tag == DT_JMPREL) m_jmprel_off = static_cast<size_t>(tag.d_un.d_ptr);
+    if (tag.d_tag == kDtNativeRel) {
+      m_rela_off = static_cast<size_t>(tag.d_un.d_ptr);
+      m_rela_dyn_off = offset;
+    }
+    if (tag.d_tag == kDtNativeRelSz) m_relasz_dyn_off = offset;
+    if (tag.d_tag == kDtNativeAndroidRel) {
+      m_aps_off = static_cast<size_t>(tag.d_un.d_ptr);
+      m_aps_dyn_off = offset;
+    }
+    if (tag.d_tag == kDtNativeAndroidRelSz) m_apssz_dyn_off = offset;
+    if (tag.d_tag == DT_SYMTAB || tag.d_tag == DT_STRTAB || tag.d_tag == DT_GNU_HASH ||
+        tag.d_tag == DT_HASH || tag.d_tag == DT_JMPREL || tag.d_tag == kDtNativeRel ||
+        tag.d_tag == kDtNativeAndroidRel) {
+      tag.d_un.d_val += m_link;
+      std::memcpy(multi_map.data + offset, &tag, sizeof(tag));
+    }
+  }
+  ASSERT_NE(m_jmprel_off, 0u);
+  ASSERT_NE(m_rela_off, 0u);
+  ASSERT_NE(m_aps_off, 0u);
+
+  for (size_t off : {m_jmprel_off, m_rela_off}) {
+    yukiplt::NativeElfRelocation rel;
+    std::memcpy(&rel, multi_map.data + off, sizeof(rel));
+    rel.r_offset = static_cast<yukiplt::NativeElfAddr>(rel.r_offset + m_link);
+    std::memcpy(multi_map.data + off, &rel, sizeof(rel));
+  }
+
+  const auto aps_bytes = encode_aps2(
+      static_cast<int64_t>(static_cast<uint64_t>(m_link + multi_built.android_got_offset)),
+      {Aps2Group{0, 0, 0, 0, {Aps2Reloc{0, yukiplt::native_reloc_info(3, kFnReloc), 0}}}});
+  ASSERT_LE(aps_bytes.size(), 64u);
+  std::memcpy(multi_map.data + m_aps_off, aps_bytes.data(), aps_bytes.size());
+
+  const uint32_t kAllSources = kSourceJmprel | kSourceNativeDynamic | kSourceNativeAndroidPacked;
+  const ImageView multi_view{m_bias, m_phdrs, multi_built.phdr_count, 12};
+  auto all_funcs = inspect_function_imports(multi_view, kAllSources);
+  ASSERT_TRUE(all_funcs);
+  ASSERT_EQ(all_funcs.value().imports.size(), 3u);
+  EXPECT_EQ(all_funcs.value().imports[0].base.import.symbol, "plt_fn");
+  EXPECT_EQ(all_funcs.value().imports[0].base.import.slot_address,
+            m_runtime + multi_built.got_offset);
+  EXPECT_EQ(all_funcs.value().imports[1].base.import.symbol, "dyn_fn");
+  EXPECT_EQ(all_funcs.value().imports[1].base.import.slot_address,
+            m_runtime + multi_built.rela_got_offset);
+  EXPECT_EQ(all_funcs.value().imports[2].base.import.symbol, "aps_fn");
+  EXPECT_EQ(all_funcs.value().imports[2].base.import.slot_address,
+            m_runtime + multi_built.android_got_offset);
+
+  auto set_dyn_val = [&](size_t dyn_off, uint64_t val) {
+    yukiplt::NativeElfDyn tag;
+    std::memcpy(&tag, multi_map.data + dyn_off, sizeof(tag));
+    tag.d_un.d_val = val;
+    std::memcpy(multi_map.data + dyn_off, &tag, sizeof(tag));
+  };
+
+  // Empty optional relocation tables {0, 0} under negative load_bias must succeed;
+  // non-empty tables resolving to runtime address 0 (vaddr = m_link - m_runtime)
+  // must fail with kOutOfBounds rather than being skipped as absent.
+  set_dyn_val(m_rela_dyn_off, m_link - m_runtime);
+  set_dyn_val(m_relasz_dyn_off, sizeof(yukiplt::NativeElfRelocation));
+  EXPECT_EQ(result_code(inspect_function_imports(multi_view, kSourceNativeDynamic)),
+            ErrorCode::kOutOfBounds);
+
+  set_dyn_val(m_rela_dyn_off, 0);
+  set_dyn_val(m_relasz_dyn_off, 0);
+  set_dyn_val(m_aps_dyn_off, m_link - m_runtime);
+  set_dyn_val(m_apssz_dyn_off, 16);
+  EXPECT_EQ(result_code(inspect_function_imports(multi_view, kSourceNativeAndroidPacked)),
+            ErrorCode::kOutOfBounds);
+
+  set_dyn_val(m_aps_dyn_off, 0);
+  set_dyn_val(m_apssz_dyn_off, 0);
+  auto empty_opt = inspect_function_imports(multi_view, kAllSources);
+  ASSERT_TRUE(empty_opt);
+  EXPECT_EQ(empty_opt.value().imports.size(), 1u);
+
+  // Nonzero underflowing pointers with zero size remain unusable on downward views,
+  // and nonzero overflowing pointers with zero size remain unusable on upward views.
+  set_dyn_val(m_rela_dyn_off, 1);
+  EXPECT_EQ(result_code(inspect_function_imports(multi_view, kSourceNativeDynamic)),
+            ErrorCode::kUnsupportedFormat);
+  set_dyn_val(m_rela_dyn_off, 0);
+  set_dyn_val(m_aps_dyn_off, 1);
+  EXPECT_EQ(result_code(inspect_function_imports(multi_view, kSourceNativeAndroidPacked)),
+            ErrorCode::kUnsupportedFormat);
+  set_dyn_val(m_aps_dyn_off, 0);
+
+  auto upward_copy = multi_built;
+  for (size_t offset = m_dyn_off;; offset += sizeof(yukiplt::NativeElfDyn)) {
+    yukiplt::NativeElfDyn tag;
+    std::memcpy(&tag, upward_copy.buffer.data() + offset, sizeof(tag));
+    if (tag.d_tag == DT_NULL) break;
+    if (tag.d_tag == kDtNativeRel) tag.d_un.d_val = std::numeric_limits<uintptr_t>::max();
+    if (tag.d_tag == kDtNativeRelSz) tag.d_un.d_val = 0;
+    std::memcpy(upward_copy.buffer.data() + offset, &tag, sizeof(tag));
+  }
+  const ImageView upward_overflow{upward_copy.load_bias(), upward_copy.phdr_table(),
+                                  upward_copy.phdr_count, 13};
+  EXPECT_EQ(result_code(inspect_function_imports(upward_overflow, kSourceNativeDynamic)),
+            ErrorCode::kUnsupportedFormat);
+
+  set_dyn_val(m_rela_dyn_off, m_link + m_rela_off);
+  set_dyn_val(m_relasz_dyn_off, sizeof(yukiplt::NativeElfRelocation));
+  set_dyn_val(m_aps_dyn_off, m_link + m_aps_off);
+  set_dyn_val(m_apssz_dyn_off, 64);
+
+#if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__riscv)
+  // On glibc system images (dptr_adjusted == true), DT_ANDROID_* remains unadjusted.
+  for (size_t offset = m_dyn_off;; offset += sizeof(yukiplt::NativeElfDyn)) {
+    yukiplt::NativeElfDyn tag;
+    std::memcpy(&tag, multi_map.data + offset, sizeof(tag));
+    if (tag.d_tag == DT_NULL) break;
+    if (tag.d_tag == DT_SYMTAB || tag.d_tag == DT_STRTAB || tag.d_tag == DT_GNU_HASH ||
+        tag.d_tag == DT_HASH || tag.d_tag == DT_JMPREL || tag.d_tag == kDtNativeRel) {
+      tag.d_un.d_val = static_cast<yukiplt::NativeElfAddr>(tag.d_un.d_val - m_link + m_runtime);
+      std::memcpy(multi_map.data + offset, &tag, sizeof(tag));
+    }
+  }
+  auto glibc_multi = inspect(m_bias, m_phdrs, multi_built.phdr_count, /*system_image=*/true);
+  ASSERT_TRUE(glibc_multi);
+  EXPECT_TRUE(glibc_multi.value().dptr_adjusted);
+  auto glibc_aps = snapshot_function_imports(glibc_multi.value(), kAllSources);
+  ASSERT_TRUE(glibc_aps);
+  ASSERT_EQ(glibc_aps.value().imports.size(), 3u);
+  EXPECT_EQ(glibc_aps.value().imports[2].base.import.slot_address,
+            m_runtime + multi_built.android_got_offset);
+#endif
+
+  // Multi-PT_LOAD downward-relocated system image end-to-end via find_image_containing().
+  auto split = ElfBuilder()
+                   .with_elf_header()
+                   .set_split_got_load(PF_R | PF_W)
+                   .add_symbol("split_fn", 1)
+                   .add_jump_slot(1)
+                   .build();
+  const uintptr_t s_runtime = split.load_bias();
+  const uintptr_t s_link = s_runtime + 0x2000;
+  const uintptr_t s_bias = static_cast<uintptr_t>(s_runtime - s_link);
+  auto* s_phdrs =
+      reinterpret_cast<yukiplt::NativeElfPhdr*>(split.buffer.data() + split.phdr_offset);
+  uintptr_t second_seg_runtime = 0;
+  for (size_t i = 0; i < split.phdr_count; ++i) {
+    if (s_phdrs[i].p_type == PT_LOAD && s_phdrs[i].p_offset != 0) {
+      second_seg_runtime = s_runtime + static_cast<uintptr_t>(s_phdrs[i].p_vaddr);
+    }
+    s_phdrs[i].p_vaddr = static_cast<yukiplt::NativeElfAddr>(s_phdrs[i].p_vaddr + s_link);
+    s_phdrs[i].p_paddr = s_phdrs[i].p_vaddr;
+  }
+  ASSERT_NE(second_seg_runtime, 0u);
+
+  static ImageView g_sys_view{};
+  g_sys_view = {s_bias, split.phdr_table(), split.phdr_count, 0};
+  ScopedSystemIterator sys_it([](int (*cb)(dl_phdr_info*, size_t, void*), void* data) -> int {
+    dl_phdr_info info{};
+    info.dlpi_addr = static_cast<yukiplt::NativeElfAddr>(g_sys_view.load_bias);
+    info.dlpi_name = "/system/lib/libdownward_split.so";
+    info.dlpi_phdr = reinterpret_cast<const ElfW(Phdr)*>(g_sys_view.phdr_table);
+    info.dlpi_phnum = static_cast<ElfW(Half)>(g_sys_view.phdr_count);
+    return cb(&info, sizeof(info), data);
+  });
+
+  auto hit_first = find_image_containing(reinterpret_cast<const void*>(s_runtime));
+  ASSERT_TRUE(hit_first);
+  EXPECT_EQ(hit_first.value().path, "/system/lib/libdownward_split.so");
+  EXPECT_EQ(hit_first.value().image.load_bias, s_bias);
+
+  auto hit_second = find_image_containing(reinterpret_cast<const void*>(second_seg_runtime));
+  ASSERT_TRUE(hit_second);
+  EXPECT_EQ(hit_second.value().path, "/system/lib/libdownward_split.so");
+
+  EXPECT_EQ(result_code(find_image_containing(reinterpret_cast<const void*>(s_runtime - 1))),
+            ErrorCode::kImageNotFound);
 }
 
 }  // namespace elf_inspector_checks

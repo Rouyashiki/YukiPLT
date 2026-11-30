@@ -799,7 +799,8 @@ using Result = detail::Expected<T, Error>;
 // aligned, readable PHDR table; keep custom mappings and metadata stable until
 // handles are released. A readable ELF header must agree on e_phnum; an in-image
 // table must match e_phoff in a readable zero-offset LOAD. External copies are
-// allowed; without a readable ELF header the supplied view is trusted.
+// allowed unless load_bias + min_vaddr wraps (downward relocation requires an
+// in-image table); without a readable ELF header the supplied view is trusted.
 // Token 0 selects linker-validated system images; a unique nonzero token selects
 // caller-managed custom loads. Mislabeling bypasses or fails system validation.
 // The view carries neither a path nor a load generation.

@@ -208,7 +208,7 @@ Result<ImportSnapshot> walk_imports_impl(const InspectedImage& image,
       ++snapshot.skipped_relocations;
       if (type != 0) {
         uintptr_t destination;
-        if (!safe_add(image.load_bias, static_cast<uintptr_t>(rela.r_offset), destination))
+        if (!image.resolve_address(static_cast<uintptr_t>(rela.r_offset), destination))
           return Error::Make(ErrorCode::kIntegerOverflow);
         if constexpr (Budgeted)
           if (auto error = batch->budget.take_objects<uintptr_t>(1)) return error;
@@ -231,7 +231,7 @@ Result<ImportSnapshot> walk_imports_impl(const InspectedImage& image,
     if (end == nullptr) return Error::Make(ErrorCode::kCorruptedElf);
 
     uintptr_t address;
-    if (!safe_add(image.load_bias, static_cast<uintptr_t>(rela.r_offset), address))
+    if (!image.resolve_address(static_cast<uintptr_t>(rela.r_offset), address))
       return Error::Make(ErrorCode::kIntegerOverflow);
     if (address % kNativeSlotSize != 0 || !image.addr_in_writable_load(address, kNativeSlotSize))
       return Error::Make(ErrorCode::kCorruptedElf);
@@ -483,9 +483,9 @@ Error resolve_versions_impl(const InspectedImage& image, size_t count, EntryAt e
   for (size_t pair : {size_t{1}, size_t{3}}) {
     if (!t.present[pair]) continue;
     if (t.values[pair + 1] == 0) return Error::Make(ErrorCode::kCorruptedElf);
-    uintptr_t address;
+    uintptr_t ver_vaddr, address;
     // Unlike SYMTAB and VERSYM, glibc leaves VERNEED/VERDEF load-relative.
-    if (!safe_add(image.load_bias, t.values[pair], address))
+    if (!narrow_address(t.values[pair], ver_vaddr) || !image.resolve_address(ver_vaddr, address))
       return Error::Make(ErrorCode::kIntegerOverflow);
     auto error = pair == 1 ? read_needs(image, address, t.values[pair + 1], versions, scan)
                            : read_definitions(image, address, t.values[pair + 1], versions, scan);
@@ -493,10 +493,11 @@ Error resolve_versions_impl(const InspectedImage& image, size_t count, EntryAt e
   }
   std::sort(versions.begin(), versions.end(),
             [](const Named& a, const Named& b) { return a.index < b.index; });
-  uintptr_t versym = t.values[0];
-  if (t.present[0] && !image.dptr_adjusted && !safe_add(image.load_bias, versym, versym))
-    return Error::Make(ErrorCode::kIntegerOverflow);
+  uintptr_t versym = 0;
   if (t.present[0]) {
+    if (!narrow_address(t.values[0], versym) ||
+        (!image.dptr_adjusted && !image.resolve_address(versym, versym)))
+      return Error::Make(ErrorCode::kIntegerOverflow);
     // A referenced symbol proves this contiguous VERSYM prefix exists. Do not
     // use a LOAD-derived dynsym upper bound as an exact version-table count.
     uintptr_t last = 0;
@@ -694,14 +695,14 @@ namespace {
 // Resolve r_offset to a runtime slot address.
 bool resolve_slot(const InspectedImage& image, uint64_t r_offset, uintptr_t& out) noexcept {
   uintptr_t offset;
-  return narrow_address(r_offset, offset) && safe_add(image.load_bias, offset, out);
+  return narrow_address(r_offset, offset) && image.resolve_address(offset, out);
 }
 
 }  // namespace
 
 Error decode_dynamic_relocations(const InspectedImage& image, RelocVisitor visit, void* context,
                                  ScanBudget* budget) {
-  if (image.rela == 0 || image.rela_size == 0) return Error::Ok();
+  if (image.rela_size == 0) return Error::Ok();
   if (image.rela_ent != 0 && image.rela_ent != sizeof(NativeElfRelocation))
     return Error::Make(ErrorCode::kUnsupportedFormat);
   if (image.rela_size % sizeof(NativeElfRelocation) != 0)
@@ -712,7 +713,7 @@ Error decode_dynamic_relocations(const InspectedImage& image, RelocVisitor visit
 
   // Allow overlap only when JMPREL is wholly inside the native table and shares
   // its end; decode the prefix once. Reject all other overlaps.
-  if (image.jmprel != 0 && image.jmprel_count != 0) {
+  if (image.jmprel_count != 0) {
     uintptr_t rela_begin = image.rela;
     uintptr_t rela_end = image.rela + image.rela_size;  // readable() proved no overflow.
     uintptr_t plt_begin = image.jmprel;
@@ -815,7 +816,7 @@ constexpr uint64_t kKnownGroupFlags =
 
 Error decode_android_packed(const InspectedImage& image, RelocVisitor visit, void* context,
                             ScanBudget* budget) {
-  if (image.android_rela == 0 || image.android_rela_size == 0) return Error::Ok();
+  if (image.android_rela_size == 0) return Error::Ok();
   if (image.android_rela_size > kMaxPackedBytes)
     return with_cause(Error::Make(ErrorCode::kOutOfBounds), ErrorCause::kScanBudget,
                       budget == nullptr ? nullptr : budget->cause);
@@ -1155,7 +1156,7 @@ Result<Snapshot> scan_functions_impl(const InspectedImage& image, FunctionScanSo
                   reinterpret_cast<const void*>(image.jmprel + i * sizeof(NativeElfRelocation)),
                   sizeof(rela));
       DecodedReloc reloc;
-      if (!safe_add(image.load_bias, static_cast<uintptr_t>(rela.r_offset), reloc.slot_address))
+      if (!image.resolve_address(static_cast<uintptr_t>(rela.r_offset), reloc.slot_address))
         return Error::Make(ErrorCode::kIntegerOverflow);
       reloc.symbol_index = reloc_sym_of(rela.r_info);
       reloc.type = reloc_type_of(rela.r_info);

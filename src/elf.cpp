@@ -105,11 +105,11 @@ static Expected<DynamicInfo, Error> parse_dynamic(uintptr_t dyn_addr, size_t dyn
         info.has_strtab = true;
         break;
       case DT_STRSZ:
-        info.dt_strsz = d.d_un.d_val;
+        info.dt_strsz = dyn_uval(d);
         info.has_strsz = true;
         break;
       case DT_SYMENT:
-        info.dt_syment = d.d_un.d_val;
+        info.dt_syment = dyn_uval(d);
         info.has_syment = true;
         break;
       case DT_GNU_HASH:
@@ -127,17 +127,17 @@ static Expected<DynamicInfo, Error> parse_dynamic(uintptr_t dyn_addr, size_t dyn
         break;
       case DT_PLTRELSZ:
         if (info.has_pltrelsz) return Error::Make(ErrorCode::kCorruptedElf);
-        info.dt_pltrelsz = d.d_un.d_val;
+        info.dt_pltrelsz = dyn_uval(d);
         info.has_pltrelsz = true;
         break;
       case DT_PLTREL:
         if (info.has_pltrel) return Error::Make(ErrorCode::kCorruptedElf);
-        info.dt_pltrel = d.d_un.d_val;
+        info.dt_pltrel = dyn_uval(d);
         info.has_pltrel = true;
         break;
       case kDtNativeRelEnt:
         if (info.has_relaent) info.reloc_tags_unusable = true;
-        info.dt_relaent = d.d_un.d_val;
+        info.dt_relaent = dyn_uval(d);
         info.has_relaent = true;
         break;
       case kDtNativeRel:
@@ -147,7 +147,7 @@ static Expected<DynamicInfo, Error> parse_dynamic(uintptr_t dyn_addr, size_t dyn
         break;
       case kDtNativeRelSz:
         if (info.has_relasz) info.reloc_tags_unusable = true;
-        info.dt_relasz = d.d_un.d_val;
+        info.dt_relasz = dyn_uval(d);
         info.has_relasz = true;
         break;
       case kDtNativeAndroidRel:
@@ -157,7 +157,7 @@ static Expected<DynamicInfo, Error> parse_dynamic(uintptr_t dyn_addr, size_t dyn
         break;
       case kDtNativeAndroidRelSz:
         if (info.has_android_relasz) info.reloc_tags_unusable = true;
-        info.dt_android_relasz = d.d_un.d_val;
+        info.dt_android_relasz = dyn_uval(d);
         info.has_android_relasz = true;
         break;
       case kDtForeignRel:

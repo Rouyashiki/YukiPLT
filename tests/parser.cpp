@@ -156,6 +156,15 @@ TEST(ElfInspector, SupportsAnchoredDownwardLoadBiasAndRejectsUnanchoredWrap) {
       (std::numeric_limits<uintptr_t>::max() - v.image.buffer.size() - 0x1000) & ~uintptr_t{0xfff};
   ASSERT_GT(link_base, runtime_base);
   const uintptr_t neg_bias = static_cast<uintptr_t>(runtime_base - link_base);
+  {
+    yukiplt::NativeElfDyn high_dyn{};
+    constexpr auto kHighBit = yukiplt::NativeElfAddr{1} << (sizeof(yukiplt::NativeElfAddr) * 8 - 1);
+    high_dyn.d_un.d_val =
+        static_cast<decltype(high_dyn.d_un.d_val)>(kHighBit | yukiplt::NativeElfAddr{0x240});
+    uintptr_t narrowed = 0;
+    ASSERT_TRUE(narrow_address(dyn_uval(high_dyn), narrowed));
+    EXPECT_EQ(narrowed, static_cast<uintptr_t>(kHighBit | yukiplt::NativeElfAddr{0x240}));
+  }
 
   for (size_t i = 0; i < v.image.phdr_count; ++i) {
     auto ph = v.get<yukiplt::NativeElfPhdr>(i * sizeof(yukiplt::NativeElfPhdr));
@@ -171,7 +180,7 @@ TEST(ElfInspector, SupportsAnchoredDownwardLoadBiasAndRejectsUnanchoredWrap) {
     if (tag.d_tag == DT_SYMTAB || tag.d_tag == DT_STRTAB || tag.d_tag == DT_GNU_HASH ||
         tag.d_tag == DT_HASH || tag.d_tag == DT_JMPREL || tag.d_tag == DT_VERSYM ||
         tag.d_tag == DT_VERNEED) {
-      tag.d_un.d_val += link_base;
+      tag.d_un.d_ptr = static_cast<yukiplt::NativeElfAddr>(tag.d_un.d_ptr + link_base);
       v.put(offset, tag);
     }
   }

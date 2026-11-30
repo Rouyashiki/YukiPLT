@@ -100,6 +100,13 @@ inline bool narrow_address(uint64_t value, uintptr_t& result) noexcept {
   return true;
 }
 
+/// Read an unsigned dynamic-tag value without sign-extending Linux/Bionic's
+/// signed Elf32_Sword `Elf32_Dyn::d_un.d_val` into `uint64_t`.
+inline uint64_t dyn_uval(const NativeElfDyn& entry) noexcept {
+  return static_cast<uint64_t>(
+      static_cast<std::make_unsigned_t<decltype(entry.d_un.d_val)>>(entry.d_un.d_val));
+}
+
 /// Resolve an ELF link-time virtual address against `load_bias` anchored at
 /// `min_vaddr`, rejecting true underflow below 0 or overflow above UINTPTR_MAX.
 inline bool resolve_vaddr(uintptr_t load_bias, uintptr_t min_vaddr, uintptr_t vaddr,

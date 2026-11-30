@@ -319,7 +319,7 @@ Result<Tags> version_tags(const InspectedImage& image) {
       if (entry.value().d_tag != wanted[j]) continue;
       if (tags.present[j]) return Error::Make(ErrorCode::kCorruptedElf);
       tags.present[j] = true;
-      tags.values[j] = entry.value().d_un.d_val;
+      tags.values[j] = dyn_uval(entry.value());
     }
   }
   return Error::Make(ErrorCode::kCorruptedElf);

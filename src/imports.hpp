@@ -161,11 +161,6 @@ Error walk_imports(const InspectedImage&, void (*visit)(void*, const ImportView&
                    size_t& skipped);
 Result<ImportSnapshot> snapshot_imports(const InspectedImage& image);
 
-// Upper bound on the dynamic symbol table index, derived from a hash table or,
-// for an empty GNU hash, the readable LOAD holding dynsym.  Shared with the
-// function-import path.
-Result<size_t> dynamic_symbol_count(const InspectedImage& image);
-
 Result<VersionedImportSnapshot> snapshot_versioned_imports(const InspectedImage& image,
                                                            CauseContext* cause = nullptr);
 // Attach version metadata to a caller-provided import set (shared by the

@@ -3,6 +3,10 @@
 
 #include "elf.hpp"
 
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "The ELF parser must be compiled with -fno-exceptions"
+#endif
+
 #include <cstring>
 
 #if defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__riscv)
@@ -12,7 +16,6 @@
 #endif
 
 #include "common.hpp"
-#include "imports.hpp"
 
 namespace yukiplt::detail {
 // Helpers
@@ -260,7 +263,9 @@ Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr
         if (!safe_add(runtime_begin, static_cast<uintptr_t>(ph.p_memsz), runtime_end))
           return Error::Make(ErrorCode::kIntegerOverflow);
 
-        image.load_segments.push_back({runtime_begin, runtime_end, ph.p_flags});
+        if (Error e = small_vec_error(
+                image.load_segments.try_push_back({runtime_begin, runtime_end, ph.p_flags})))
+          return e;
         break;
       }
       case PT_DYNAMIC:
@@ -757,43 +762,6 @@ Expected<uint32_t, Error> lookup_symbol(const InspectedImage& image, const char*
   if (image.gnu_hash == 0 && image.sysv_hash == 0) return Error::Make(ErrorCode::kNoHashTable);
 
   return Error::Make(ErrorCode::kSymbolNotFound);
-}
-// Relocation resolver
-
-Expected<SmallVec<ResolvedSlot>, Error> resolve_slots(const InspectedImage& image,
-                                                      const char* symbol_name) {
-  if (symbol_name == nullptr) return Error::Make(ErrorCode::kNullPointer);
-
-  // Validate all JMPREL metadata and reject duplicate slots before filtering.
-  // Undefined imports require relocation scanning, not hash lookup.
-  auto snapshot = snapshot_imports(image);
-  if (!snapshot) return snapshot.error();
-
-  SmallVec<ResolvedSlot> slots;
-  for (const ImportInfo& entry : snapshot.value().imports) {
-    if (entry.symbol != symbol_name) continue;
-    slots.push_back({entry.slot_address, entry.symbol_index});
-  }
-  if (slots.empty()) return Error::Make(ErrorCode::kSymbolNotFound);
-  return slots;
-}
-
-Expected<ResolvedSlot, Error> resolve_unique_slot(const InspectedImage& image,
-                                                  const char* symbol_name) {
-  auto slots = resolve_slots(image, symbol_name);
-  if (!slots) return slots.error();
-
-  const auto& matches = slots.value();
-  // resolve_slots never returns an empty success, but keep the guard explicit.
-  if (matches.empty()) return Error::Make(ErrorCode::kSymbolNotFound);
-
-  // resolve_slots() already rejected any two records naming one slot, so
-  // several matches are distinct slots.
-
-  // Distinct matching slots are ambiguous even when their values agree.
-  if (matches.size() > 1) return Error::Make(ErrorCode::kAmbiguousSymbol);
-
-  return matches[0];
 }
 
 }  // namespace yukiplt::detail

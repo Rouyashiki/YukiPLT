@@ -7,6 +7,7 @@
 
 #include "common.hpp"
 #include "maps_cache.hpp"
+#include "memory.hpp"
 #include "registry.hpp"
 #if defined(__linux__)
 #include <linux/futex.h>

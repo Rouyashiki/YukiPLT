@@ -40,23 +40,20 @@ static_assert(YUKIPLT_C_RULE_ABANDON == 6 &&
               static_cast<uint32_t>(RuleOperationStage::kAbandon) == 6);
 static_assert(YUKIPLT_C_RULE_VERIFY == 7 &&
               static_cast<uint32_t>(RuleOperationStage::kVerify) == 7);
-struct Rules final : Object {
-  Rules() : Object(Kind::kRules) {}
+struct Rules final : TypedObject<Kind::kRules> {
   RuleSet value;
   bool can_destroy() const noexcept override { return value.statistics().active_handles == 0; }
 };
-struct Report final : Object {
-  Report() : Object(Kind::kRuleReport) {}
+struct Report final : TypedObject<Kind::kRuleReport> {
   RuleOperationReport value;
   yukiplt_c_rule_report_info info{};
 };
-struct Bindings final : Object {
-  Bindings() : Object(Kind::kBindings) {}
+struct Bindings final : TypedObject<Kind::kBindings> {
   std::vector<RuleBinding> value;
 };
 template <typename T, typename H>
-std::shared_ptr<T> get(const H* handle, Kind kind) {
-  return handle ? std::static_pointer_cast<T>(acquire(handle->token, kind)) : nullptr;
+detail::CheckedShared<T> get(const H* handle, Kind kind) {
+  return handle ? detail::static_pointer_cast<T>(acquire(handle->token, kind)) : nullptr;
 }
 bool valid_filter(const yukiplt_c_image_selector& f) noexcept {
   return f.struct_size == sizeof(f) && f.match <= YUKIPLT_C_IMAGE_BIAS;
@@ -101,7 +98,8 @@ yukiplt_c_error run(yukiplt_c_rules* h, yukiplt_c_rule_report* out, F&& f) noexc
     if (out->token) return invalid();
     auto rules = get<Rules>(h, Kind::kRules);
     if (!rules) return invalid();
-    auto report = std::make_shared<Report>();
+    auto report = detail::try_make_shared<Report>();
+    if (!report) return Error::Make(ErrorCode::kOutOfMemory);
     auto token = publish(report);
     if (!token) return token.error();
     // Publish the report owner before entering the effectful core. Even an
@@ -148,7 +146,7 @@ yukiplt_c_error yukiplt_c_rules_create(yukiplt_c_rules* out) noexcept {
   return boundary([&]() -> Error {
     if (!out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token) return invalid();
-    auto token = publish(std::make_shared<Rules>());
+    auto token = publish(detail::try_make_shared<Rules>());
     if (!token) return token.error();
     out->token = token.value();
     return Error::Ok();
@@ -302,7 +300,8 @@ yukiplt_c_error yukiplt_c_rules_snapshot_bindings(const yukiplt_c_rules* h,
     if (out->token) return invalid();
     auto rules = get<Rules>(h, Kind::kRules);
     if (!rules) return invalid();
-    auto result = std::make_shared<Bindings>();
+    auto result = detail::try_make_shared<Bindings>();
+    if (!result) return Error::Make(ErrorCode::kOutOfMemory);
     result->value = rules->value.bindings();
     auto token = publish(result);
     if (!token) return token.error();

@@ -125,7 +125,9 @@ Result<size_t> symbol_count(const InspectedImage& image) {
 
 }  // namespace
 
-Result<size_t> dynamic_symbol_count(const InspectedImage& image) { return symbol_count(image); }
+Result<size_t> dynamic_symbol_count(const InspectedImage& image) noexcept {
+  return symbol_count(image);
+}
 
 namespace {
 struct BatchImportScan {
@@ -267,6 +269,45 @@ Error walk_imports(const InspectedImage& image, void (*visit)(void*, const Impor
 }
 Result<ImportSnapshot> snapshot_imports(const InspectedImage& image) {
   return walk_imports_impl<true>(image);
+}
+
+// Relocation resolver
+
+Expected<CheckedSmallVec<ResolvedSlot>, Error> resolve_slots(const InspectedImage& image,
+                                                             const char* symbol_name) {
+  if (symbol_name == nullptr) return Error::Make(ErrorCode::kNullPointer);
+
+  // Validate all JMPREL metadata and reject duplicate slots before filtering.
+  // Undefined imports require relocation scanning, not hash lookup.
+  auto snapshot = snapshot_imports(image);
+  if (!snapshot) return snapshot.error();
+
+  CheckedSmallVec<ResolvedSlot> slots;
+  for (const ImportInfo& entry : snapshot.value().imports) {
+    if (entry.symbol != symbol_name) continue;
+    if (Error e = small_vec_error(slots.try_push_back({entry.slot_address, entry.symbol_index})))
+      return e;
+  }
+  if (slots.empty()) return Error::Make(ErrorCode::kSymbolNotFound);
+  return slots;
+}
+
+Expected<ResolvedSlot, Error> resolve_unique_slot(const InspectedImage& image,
+                                                  const char* symbol_name) {
+  auto slots = resolve_slots(image, symbol_name);
+  if (!slots) return slots.error();
+
+  const auto& matches = slots.value();
+  // resolve_slots never returns an empty success, but keep the guard explicit.
+  if (matches.empty()) return Error::Make(ErrorCode::kSymbolNotFound);
+
+  // resolve_slots() already rejected any two records naming one slot, so
+  // several matches are distinct slots.
+
+  // Distinct matching slots are ambiguous even when their values agree.
+  if (matches.size() > 1) return Error::Make(ErrorCode::kAmbiguousSymbol);
+
+  return matches[0];
 }
 
 namespace {

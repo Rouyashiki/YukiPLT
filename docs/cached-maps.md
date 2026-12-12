@@ -6,7 +6,9 @@ maps snapshot saved by the host. Both own the parsed mapping data. The host
 asserts that imported addresses belong to this process or its controlled parent
 and still describe the relevant mappings. Parsing checks structure and bounds.
 Input and materialized mapping/page data each have a 64 MiB logical limit and at most
-1,048,576 mapping records are accepted.
+1,048,576 mapping records are accepted. A snapshot that exceeds a logical
+limit returns `kOutOfBounds`. If a record or page allocation fails, the call
+returns `kOutOfMemory` and leaves the previous snapshot unchanged.
 
 Pass the cache explicitly to `hook_batch_cached`, `hook_imports_cached`, or
 `hook_function_imports_cached`. Named variants bind the system path, and

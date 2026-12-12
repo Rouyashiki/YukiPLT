@@ -9,13 +9,22 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#if defined(__cpp_exceptions)
 #include <stdexcept>
+#endif
 #include <type_traits>
 #include <utility>
 
+#include "small_vec.hpp"
 #include "yukiplt.hpp"
 
 namespace yukiplt::detail {
+inline Error small_vec_error(SmallVecStatus status) noexcept {
+  if (status == SmallVecStatus::kOk) return Error::Ok();
+  return Error::Make(status == SmallVecStatus::kOutOfMemory ? ErrorCode::kOutOfMemory
+                                                            : ErrorCode::kIntegerOverflow);
+}
+
 Error process_entry() noexcept;
 // Stack-owned admission. A nested operation borrows the active thread's lease.
 class AdmittedOperation;
@@ -138,166 +147,6 @@ class NoDestructor {
   alignas(T) unsigned char storage_[sizeof(T)];
 };
 
-/// Fixed-capacity inline storage with heap overflow.
-///
-/// Stores up to N elements on the stack.  When the count exceeds N, all
-/// elements are moved to a heap allocation that doubles in capacity.
-template <typename T, size_t N = 8>
-class SmallVec {
-  static_assert(std::is_trivially_destructible_v<T> || std::is_nothrow_destructible_v<T>,
-                "T must be trivially or nothrow destructible");
-
- public:
-  SmallVec() noexcept = default;
-
-  ~SmallVec() {
-    clear();
-    if (heap_) ::operator delete(heap_);
-  }
-
-  SmallVec(const SmallVec& o) {
-    reserve(o.size_);
-    for (size_t i = 0; i < o.size_; ++i) new (ptr() + i) T(o[i]);
-    size_ = o.size_;
-  }
-
-  SmallVec(SmallVec&& o) noexcept {
-    if (o.on_heap()) {
-      heap_ = o.heap_;
-      capacity_ = o.capacity_;
-      size_ = o.size_;
-      o.heap_ = nullptr;
-      o.capacity_ = 0;
-      o.size_ = 0;
-    } else {
-      for (size_t i = 0; i < o.size_; ++i) new (inline_ptr() + i) T(std::move(o.inline_ptr()[i]));
-      size_ = o.size_;
-      o.clear();
-    }
-  }
-
-  SmallVec& operator=(const SmallVec& o) {
-    if (this != &o) {
-      clear();
-      reserve(o.size_);
-      for (size_t i = 0; i < o.size_; ++i) new (ptr() + i) T(o[i]);
-      size_ = o.size_;
-    }
-    return *this;
-  }
-
-  SmallVec& operator=(SmallVec&& o) noexcept {
-    if (this != &o) {
-      clear();
-      if (heap_) {
-        ::operator delete(heap_);
-        heap_ = nullptr;
-      }
-      if (o.on_heap()) {
-        heap_ = o.heap_;
-        capacity_ = o.capacity_;
-        size_ = o.size_;
-        o.heap_ = nullptr;
-        o.capacity_ = 0;
-        o.size_ = 0;
-      } else {
-        capacity_ = 0;
-        for (size_t i = 0; i < o.size_; ++i) new (inline_ptr() + i) T(std::move(o.inline_ptr()[i]));
-        size_ = o.size_;
-        o.clear();
-      }
-    }
-    return *this;
-  }
-
-  void push_back(const T& val) {
-    ensure_capacity(size_ + 1);
-    new (ptr() + size_) T(val);
-    ++size_;
-  }
-
-  void push_back(T&& val) {
-    ensure_capacity(size_ + 1);
-    new (ptr() + size_) T(std::move(val));
-    ++size_;
-  }
-
-  template <typename... Args>
-  T& emplace_back(Args&&... args) {
-    ensure_capacity(size_ + 1);
-    T* p = new (ptr() + size_) T(std::forward<Args>(args)...);
-    ++size_;
-    return *p;
-  }
-
-  void clear() noexcept {
-    if constexpr (!std::is_trivially_destructible_v<T>) {
-      for (size_t i = 0; i < size_; ++i) ptr()[i].~T();
-    }
-    size_ = 0;
-  }
-
-  /// Remove the last element.  Undefined if empty.
-  void pop_back() noexcept {
-    --size_;
-    if constexpr (!std::is_trivially_destructible_v<T>) ptr()[size_].~T();
-  }
-
-  void reserve(size_t new_cap) {
-    if (new_cap <= capacity()) return;
-    grow(new_cap);
-  }
-
-  [[nodiscard]] T& operator[](size_t i) noexcept { return ptr()[i]; }
-  [[nodiscard]] const T& operator[](size_t i) const noexcept { return ptr()[i]; }
-
-  [[nodiscard]] T* begin() noexcept { return ptr(); }
-  [[nodiscard]] T* end() noexcept { return ptr() + size_; }
-  [[nodiscard]] const T* begin() const noexcept { return ptr(); }
-  [[nodiscard]] const T* end() const noexcept { return ptr() + size_; }
-  [[nodiscard]] const T* data() const noexcept { return ptr(); }
-
-  [[nodiscard]] size_t size() const noexcept { return size_; }
-  [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
-  [[nodiscard]] size_t capacity() const noexcept { return on_heap() ? capacity_ : N; }
-
- private:
-  [[nodiscard]] bool on_heap() const noexcept { return heap_ != nullptr; }
-
-  [[nodiscard]] T* inline_ptr() noexcept { return reinterpret_cast<T*>(&inline_storage_); }
-  [[nodiscard]] const T* inline_ptr() const noexcept {
-    return reinterpret_cast<const T*>(&inline_storage_);
-  }
-
-  [[nodiscard]] T* ptr() noexcept { return on_heap() ? heap_ : inline_ptr(); }
-  [[nodiscard]] const T* ptr() const noexcept { return on_heap() ? heap_ : inline_ptr(); }
-
-  void ensure_capacity(size_t needed) {
-    if (needed <= capacity()) return;
-    size_t new_cap = capacity() * 2;
-    if (new_cap < needed) new_cap = needed;
-    grow(new_cap);
-  }
-
-  void grow(size_t new_cap) {
-    T* new_buf = static_cast<T*>(::operator new(new_cap * sizeof(T)));
-    T* old = ptr();
-    for (size_t i = 0; i < size_; ++i) {
-      new (new_buf + i) T(std::move(old[i]));
-      old[i].~T();
-    }
-    if (heap_) ::operator delete(heap_);
-    heap_ = new_buf;
-    capacity_ = new_cap;
-  }
-
-  // Inline storage: aligned for T, room for N elements.
-  typename std::aligned_storage<sizeof(T) * N, alignof(T)>::type inline_storage_{};
-  T* heap_ = nullptr;
-  size_t capacity_ = 0;
-  size_t size_ = 0;
-};
-
 struct CauseContext {
   ErrorCause value = ErrorCause::kNone;
 };
@@ -315,6 +164,7 @@ inline Error with_cause(Error error, ErrorCause value, CauseContext* cause = nul
 /// the causes `error.code` can have, otherwise the code's default cause.
 ErrorCause resolve_cause(const Error& error, ErrorCause noted) noexcept;
 
+#if defined(__cpp_exceptions)
 // Map contained exceptions: bad_alloc to OutOfMemory, length_error to
 // IntegerOverflow, others to UnsupportedFormat with InternalException.
 // Host callbacks use OutOfMemory or UnsupportedFormat with HostCallback.
@@ -343,6 +193,8 @@ inline Error current_exception_error(ExceptionOrigin origin = ExceptionOrigin::k
                       cause);
   }
 }
+
+#endif  // defined(__cpp_exceptions)
 
 // Per-operation work limits, shared across selected sources and candidate images.
 // Bytes count cumulative logical records/index payloads/text copied, including

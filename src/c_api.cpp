@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <map>
 #include <mutex>
 #include <new>
 #include <random>
@@ -795,59 +794,26 @@ yukiplt_c_error yukiplt_c_hook_functions_diagnosed_named(
 
 namespace yukiplt::detail::c_objects {
 namespace {
-struct Store {
-  std::mutex mutex;
-  // Node-based storage releases each allocation at erase; an empty libc++
-  // tree retains no bucket array across a static host unload.
-  std::map<uint64_t, std::shared_ptr<Object>> objects;
-  uint64_t next = 1;
-  uint64_t salt;
-  Store() {
-    std::random_device random;
-    salt = (uint64_t{random()} << 32) ^ random();
-  }
-};
-Store& store() {
-  static NoDestructor<Store> value;
+uint64_t make_salt() {
+  std::random_device random;
+  return (uint64_t{random()} << 32) ^ random();
+}
+ObjectTable& store() {
+  static NoDestructor<ObjectTable> value(make_salt());
   return value.get();
 }
 }  // namespace
-Result<uint64_t> publish(std::shared_ptr<Object> object) {
-  auto& s = store();
-  std::lock_guard<std::mutex> lock(s.mutex);
-  // IDs never repeat within a copy, including after failed allocation. Refuse
-  // exhaustion instead of wrapping into a previously released generation.
-  if (s.next == std::numeric_limits<uint64_t>::max()) return Error::Make(ErrorCode::kOutOfBounds);
-  uint64_t token = s.next++ ^ s.salt;
-  if (token == 0) {
-    if (s.next == std::numeric_limits<uint64_t>::max()) return Error::Make(ErrorCode::kOutOfBounds);
-    token = s.next++ ^ s.salt;
-  }
-  s.objects.emplace(token, std::move(object));
-  return token;
+Result<uint64_t> publish(CheckedShared<Object> object) {
+  if (!object) return Error::Make(ErrorCode::kOutOfMemory);
+  return store().publish(std::move(object));
 }
-std::shared_ptr<Object> acquire(uint64_t token, Kind kind) {
+CheckedShared<Object> acquire(uint64_t token, Kind kind) {
   if (!token) return {};
-  auto& s = store();
-  std::lock_guard<std::mutex> lock(s.mutex);
-  auto found = s.objects.find(token);
-  return found != s.objects.end() && found->second->kind == kind ? found->second : nullptr;
+  return store().acquire(token, kind);
 }
 Error destroy(uint64_t& token, Kind kind) {
   if (!token) return Error::Ok();
-  auto lease = acquire(token, kind);
-  if (!lease || !lease->can_destroy()) return invalid();
-  std::shared_ptr<Object> retired;
-  {
-    auto& s = store();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    auto found = s.objects.find(token);
-    if (found == s.objects.end() || found->second->kind != kind) return invalid();
-    retired = std::move(found->second);
-    s.objects.erase(found);
-    token = 0;
-  }
-  return Error::Ok();
+  return store().destroy(token, kind);
 }
 }  // namespace yukiplt::detail::c_objects
 
@@ -1195,7 +1161,8 @@ yukiplt_c_error yukiplt_c_maps_cache_create(yukiplt_c_maps_cache* out) noexcept 
   return guarded(admission.context(), [&]() -> Error {
     if (!out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token) return Error::Make(ErrorCode::kInvalidArgument);
-    auto cache = std::make_shared<detail::c_objects::CacheObject>();
+    auto cache = detail::try_make_shared<detail::c_objects::CacheObject>();
+    if (!cache) return Error::Make(ErrorCode::kOutOfMemory);
     auto id = detail::c_objects::publish(cache);
     if (!id) return id.error();
     out->token = id.value();

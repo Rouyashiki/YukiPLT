@@ -97,8 +97,12 @@ its `lib/cmake/YukiPLT` directory. The target advertises C++17 for C++ callers. 
 when linking the static archive, enable the C++ toolchain and set the final
 target's `LINKER_LANGUAGE` to `CXX`.
 
-For source embedding, include `cmake/YukiPLTSources.cmake` and use its
-`YUKIPLT_SOURCES` list. Compile implementation sources as C++17 without language
+For source embedding, include `cmake/YukiPLTSources.cmake` in the directory
+that creates the target and use its `YUKIPLT_SOURCES` list. The manifest sets
+`-fno-exceptions` for `elf.cpp` and `maps_snapshot.cpp`. If a parent directory
+includes the manifest, call `yukiplt_configure_parsers()` in the target directory
+to apply these source properties there. Other SDK sources still require exceptions.
+Compile implementation sources as C++17 without language
 extensions, with PIC, `YUKIPLT_STATIC=1`, hidden default/inline visibility and
 the public include directory. Define `YUKIPLT_STATIC` in caller translation
 units too. Supply the same runtime and system dependencies as the library

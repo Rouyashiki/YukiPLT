@@ -50,18 +50,16 @@ struct TextBytes {
     return bytes;
   }
 };
-struct Images final : Object {
+struct Images final : TypedObject<Kind::kImages> {
   TextBytes text_bytes;
-  Images() : Object(Kind::kImages) {}
   std::vector<NamedImage> values;
 };
-struct Imports final : Object {
+struct Imports final : TypedObject<Kind::kImports> {
   TextBytes text_bytes;
-  Imports() : Object(Kind::kImports) {}
   std::variant<ImportSnapshot, VersionedImportSnapshot, FunctionImportSnapshot> value;
 };
 template <typename T, typename H>
-Error publish_to(std::shared_ptr<T> value, H* out) {
+Error publish_to(detail::CheckedShared<T> value, H* out) {
   auto token = publish(std::move(value));
   if (!token) return token.error();
   out->token = token.value();
@@ -70,7 +68,8 @@ Error publish_to(std::shared_ptr<T> value, H* out) {
 template <typename T>
 Error save(Result<T>&& result, yukiplt_c_import_snapshot* out) {
   if (!result) return result.error();
-  auto snapshot = std::make_shared<Imports>();
+  auto snapshot = detail::try_make_shared<Imports>();
+  if (!snapshot) return Error::Make(ErrorCode::kOutOfMemory);
   snapshot->value = std::move(result.value());
   return publish_to(std::move(snapshot), out);
 }
@@ -132,7 +131,8 @@ yukiplt_c_error yukiplt_c_find_images(const yukiplt_c_image_selector* selected,
     auto result = find_images(
         {static_cast<ImageMatch>(selected->match), selected->name, selected->load_bias});
     if (!result) return result.error();
-    auto value = std::make_shared<Images>();
+    auto value = detail::try_make_shared<Images>();
+    if (!value) return Error::Make(ErrorCode::kOutOfMemory);
     value->values = std::move(result.value());
     return publish_to(std::move(value), out);
   });
@@ -148,7 +148,8 @@ yukiplt_c_error yukiplt_c_find_image_containing(const void* address,
     if (out->token) return invalid();
     auto result = find_image_containing(address);
     if (!result) return result.error();
-    auto value = std::make_shared<Images>();
+    auto value = detail::try_make_shared<Images>();
+    if (!value) return Error::Make(ErrorCode::kOutOfMemory);
     value->values.push_back(std::move(result.value()));
     return publish_to(std::move(value), out);
   });
@@ -368,9 +369,8 @@ static_assert(YUKIPLT_C_TEXT_PREFIX == 2 && static_cast<uint32_t>(TextMatchKind:
 static_assert(YUKIPLT_C_TEXT_SUFFIX == 3 && static_cast<uint32_t>(TextMatchKind::kSuffix) == 3);
 static_assert(YUKIPLT_C_TEXT_SUBSTRING == 4 &&
               static_cast<uint32_t>(TextMatchKind::kSubstring) == 4);
-struct Candidates final : Object {
+struct Candidates final : TypedObject<Kind::kCandidates> {
   TextBytes text_bytes;
-  Candidates() : Object(Kind::kCandidates) {}
   std::vector<FunctionCandidate> value;
 };
 bool valid_text(const yukiplt_c_text_match& text) noexcept {
@@ -484,7 +484,8 @@ yukiplt_c_error yukiplt_c_expand_candidates(const yukiplt_c_candidate_image* inp
             detail_result.cause = ErrorCause::kHostCallback;
           return expanded.error();
         }
-        auto owned = std::make_shared<Candidates>();
+        auto owned = detail::try_make_shared<Candidates>();
+        if (!owned) return Error::Make(ErrorCode::kOutOfMemory);
         owned->value = std::move(expanded.value());
         auto token = publish(owned);
         if (!token) return token.error();

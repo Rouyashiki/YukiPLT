@@ -27,7 +27,7 @@ struct InspectedImage {
   uintptr_t min_vaddr = 0;
 
   /// PT_LOAD segments, sorted by vaddr_begin.
-  SmallVec<LoadSegment> load_segments;
+  CheckedSmallVec<LoadSegment> load_segments;
 
   /// Symbol table (DT_SYMTAB runtime address).
   uintptr_t symtab = 0;
@@ -150,6 +150,10 @@ struct LoadBiasAnchor {
 Expected<InspectedImage, Error> inspect(uintptr_t load_bias, const NativeElfPhdr* phdr_table,
                                         size_t phdr_count, bool system_image = false);
 
+// Upper bound on the dynamic symbol table index, derived from a hash table or,
+// for an empty GNU hash, the readable LOAD holding dynsym.
+Result<size_t> dynamic_symbol_count(const InspectedImage& image) noexcept;
+
 /// Compute the GNU hash of a symbol name (dl_new_hash).
 uint32_t gnu_hash_value(const char* name) noexcept;
 
@@ -182,8 +186,8 @@ struct ResolvedSlot {
 // Validate all JMPREL entries and return matching records in table order.
 // Duplicate slots are corrupt; no matches yields SymbolNotFound. Allocation
 // exceptions are translated by the public boundary.
-Expected<SmallVec<ResolvedSlot>, Error> resolve_slots(const InspectedImage& image,
-                                                      const char* symbol_name);
+Expected<CheckedSmallVec<ResolvedSlot>, Error> resolve_slots(const InspectedImage& image,
+                                                             const char* symbol_name);
 
 // Resolve one slot: no match is SymbolNotFound, duplicate records are
 // CorruptedElf, and multiple distinct slots are AmbiguousSymbol.

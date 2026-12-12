@@ -29,16 +29,14 @@ static_assert(YUKIPLT_C_SESSION_INVALIDATED == 6 &&
               static_cast<uint32_t>(SessionState::kInvalidated) == 6);
 static_assert(YUKIPLT_C_SESSION_ABANDONED == 7 &&
               static_cast<uint32_t>(SessionState::kAbandoned) == 7);
-struct Plan final : Object {
-  Plan() : Object(Kind::kPlan) {}
+struct Plan final : TypedObject<Kind::kPlan> {
   std::variant<HookPlan, FunctionHookPlan> value;
 };
 struct Recovery {
   RecoveryDiagnostic diagnostic;
   size_t page_offset = 0;
 };
-struct Session final : Object {
-  Session() : Object(Kind::kSession) {}
+struct Session final : TypedObject<Kind::kSession> {
   std::variant<HookSession, FunctionHookSession> value;
   std::vector<Recovery> recovery;
   std::vector<ResidualPage> pages;
@@ -55,9 +53,9 @@ struct Session final : Object {
   }
 };
 template <typename T, typename H>
-std::shared_ptr<T> get(const H* handle, Kind kind) {
+detail::CheckedShared<T> get(const H* handle, Kind kind) {
   if (!handle) return {};
-  return std::static_pointer_cast<T>(acquire(handle->token, kind));
+  return detail::static_pointer_cast<T>(acquire(handle->token, kind));
 }
 template <typename F>
 yukiplt_c_error with_session(const yukiplt_c_session* h, F&& f) noexcept {
@@ -206,7 +204,8 @@ Error build(const Input* input, size_t count, yukiplt_c_plan* out, size_t* faile
   auto result = builder(targets.data(), targets.size(), failed);
   if (!result) return result.error();
   if (failed) *failed = SIZE_MAX;
-  auto value = std::make_shared<Plan>();
+  auto value = detail::try_make_shared<Plan>();
+  if (!value) return Error::Make(ErrorCode::kOutOfMemory);
   value->value = std::move(result.value());
   auto token = publish(value);
   if (!token) return token.error();
@@ -309,7 +308,8 @@ yukiplt_c_error yukiplt_c_prepare_session(const yukiplt_c_plan* h,
     if (out->token) return invalid();
     auto p = get<Plan>(h, Kind::kPlan);
     if (!p) return invalid();
-    auto owned = std::make_shared<Session>();
+    auto owned = detail::try_make_shared<Session>();
+    if (!owned) return Error::Make(ErrorCode::kOutOfMemory);
     auto error = std::visit(
         [&](const auto& plan) -> Error {
           auto result = [&] {

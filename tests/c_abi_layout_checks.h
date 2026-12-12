@@ -6,11 +6,15 @@
 #define YUKIPLT_TEST_C_ABI_LAYOUT_CHECKS_H_
 #include "yukiplt.h"
 #ifdef __cplusplus
+#include <type_traits>
+
 #define YK_STATIC_ASSERT(value) static_assert(value)
 #define YK_ALIGNOF(type) alignof(type)
+#define YK_HAS_TOKEN(type) std::is_same_v<decltype(type::token), uint64_t>
 #else
 #define YK_STATIC_ASSERT(value) _Static_assert(value, #value)
 #define YK_ALIGNOF(type) _Alignof(type)
+#define YK_HAS_TOKEN(type) _Generic(((type*)0)->token, uint64_t: 1, default: 0)
 #endif
 // Fixed numeric contract from the pre-extension C ABI baseline.
 YK_STATIC_ASSERT(YUKIPLT_C_SUCCESS == (0));
@@ -121,12 +125,30 @@ YK_STATIC_ASSERT(YUKIPLT_C_FEATURE_ORIGINAL_LOAD == 8);
 YK_STATIC_ASSERT(YUKIPLT_C_FEATURE_NAMED_IMAGE == 9);
 YK_STATIC_ASSERT(YUKIPLT_C_CAUSE_NONE == 0 && YUKIPLT_C_CAUSE_PLATFORM == 19);
 YK_STATIC_ASSERT(YUKIPLT_C_CAUSE_SLOT_DRIFT == 21);
-YK_STATIC_ASSERT(sizeof(yukiplt_c_error) == 8 && sizeof(yukiplt_c_handle) == 8);
+YK_STATIC_ASSERT(sizeof(yukiplt_c_error) == 8);
 YK_STATIC_ASSERT(offsetof(yukiplt_c_error, code) == 0);
 YK_STATIC_ASSERT(offsetof(yukiplt_c_error, sys_errno) == 4);
-YK_STATIC_ASSERT(offsetof(yukiplt_c_handle, token) == 0);
 YK_STATIC_ASSERT(YK_ALIGNOF(yukiplt_c_error) == YK_ALIGNOF(uint32_t));
-YK_STATIC_ASSERT(YK_ALIGNOF(yukiplt_c_handle) == YK_ALIGNOF(uint64_t));
+
+// Each opaque token has the target ABI's uint64_t alignment, including on 32-bit targets.
+#define YK_CHECK_TOKEN(type)                                  \
+  YK_STATIC_ASSERT(sizeof(type) == 8);                        \
+  YK_STATIC_ASSERT(YK_ALIGNOF(type) == YK_ALIGNOF(uint64_t)); \
+  YK_STATIC_ASSERT(offsetof(type, token) == 0);               \
+  YK_STATIC_ASSERT(YK_HAS_TOKEN(type))
+YK_CHECK_TOKEN(yukiplt_c_handle);
+YK_CHECK_TOKEN(yukiplt_c_maps_cache);
+YK_CHECK_TOKEN(yukiplt_c_image_list);
+YK_CHECK_TOKEN(yukiplt_c_import_snapshot);
+YK_CHECK_TOKEN(yukiplt_c_plan);
+YK_CHECK_TOKEN(yukiplt_c_session);
+YK_CHECK_TOKEN(yukiplt_c_rules);
+YK_CHECK_TOKEN(yukiplt_c_rule_report);
+YK_CHECK_TOKEN(yukiplt_c_bindings);
+YK_CHECK_TOKEN(yukiplt_c_candidates);
+#undef YK_CHECK_TOKEN
+#undef YK_HAS_TOKEN
+
 YK_STATIC_ASSERT(offsetof(yukiplt_c_function_selector, base) == 16);
 YK_STATIC_ASSERT(offsetof(yukiplt_c_recovery_diagnostic, stage) == 0);
 YK_STATIC_ASSERT(offsetof(yukiplt_c_recovery_diagnostic, error) == 4);

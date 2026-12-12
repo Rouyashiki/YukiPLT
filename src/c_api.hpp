@@ -5,44 +5,27 @@
 #define YUKIPLT_C_API_HPP_
 
 #include <cstring>
-#include <memory>
 #include <string_view>
 
+#include "c_object_table.hpp"
 #include "common.hpp"
 #include "yukiplt.h"
 #include "yukiplt.hpp"
 
 namespace yukiplt::detail::c_objects {
-enum class Kind {
-  kImages,
-  kImports,
-  kPlan,
-  kSession,
-  kRules,
-  kRuleReport,
-  kBindings,
-  kCandidates,
-  kMapsCache
+template <Kind K>
+struct TypedObject : Object {
+  TypedObject() noexcept : Object(K) {}
 };
-struct Object {
-  explicit Object(Kind value) noexcept : kind(value) {}
-  virtual ~Object() = default;
-  virtual bool can_destroy() const noexcept { return true; }
-  const Kind kind;
-};
-// Per-copy table. The mutex protects only lookup/publication/removal. Leases
-// keep object storage alive without holding the table lock across core calls.
-// Callers still serialize access to each object, including destruction.
-Result<uint64_t> publish(std::shared_ptr<Object> object);
-std::shared_ptr<Object> acquire(uint64_t token, Kind kind);
+Result<uint64_t> publish(CheckedShared<Object> object);
+CheckedShared<Object> acquire(uint64_t token, Kind kind);
 Error destroy(uint64_t& token, Kind kind);
-struct CacheObject final : Object {
-  CacheObject() : Object(Kind::kMapsCache) {}
+struct CacheObject final : TypedObject<Kind::kMapsCache> {
   MapsCache value;
   bool can_destroy() const noexcept override { return !value.has_bindings(); }
 };
-inline std::shared_ptr<CacheObject> get_cache(const yukiplt_c_maps_cache* cache) {
-  return cache ? std::static_pointer_cast<CacheObject>(acquire(cache->token, Kind::kMapsCache))
+inline CheckedShared<CacheObject> get_cache(const yukiplt_c_maps_cache* cache) {
+  return cache ? static_pointer_cast<CacheObject>(acquire(cache->token, Kind::kMapsCache))
                : nullptr;
 }
 inline yukiplt_c_error converted(Error e) noexcept {

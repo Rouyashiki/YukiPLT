@@ -783,7 +783,8 @@ struct RawAps2 {
   explicit RawAps2(std::vector<uint8_t> stream, size_t padded_size = 0) : bytes(std::move(stream)) {
     if (padded_size > bytes.size()) bytes.resize(padded_size, 0);
     const uintptr_t base = reinterpret_cast<uintptr_t>(bytes.data());
-    image.load_segments.push_back({base, base + bytes.size(), PF_R | PF_W});
+    EXPECT_EQ(image.load_segments.try_push_back({base, base + bytes.size(), PF_R | PF_W}),
+              detail::SmallVecStatus::kOk);
     image.android_rela = base;
     image.android_rela_size = bytes.size();
   }

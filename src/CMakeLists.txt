@@ -4,6 +4,7 @@
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
+yukiplt_configure_parsers()
 add_library(yukiplt ${YUKIPLT_LIBRARY_TYPE} ${YUKIPLT_SOURCES})
 add_library(YukiPLT::yukiplt ALIAS yukiplt)
 target_compile_features(yukiplt PUBLIC cxx_std_17)

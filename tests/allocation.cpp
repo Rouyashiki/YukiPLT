@@ -19,11 +19,15 @@
 
 namespace {
 thread_local int fail_after = -1;
+
+void* allocate(std::size_t size) noexcept {
+  if (fail_after >= 0 && fail_after-- == 0) return nullptr;
+  return std::malloc(size == 0 ? 1 : size);
 }
+}  // namespace
 
 void* operator new(std::size_t size) {
-  if (fail_after >= 0 && fail_after-- == 0) throw std::bad_alloc();
-  if (void* result = std::malloc(size == 0 ? 1 : size)) return result;
+  if (void* result = allocate(size)) return result;
   throw std::bad_alloc();
 }
 void operator delete(void* pointer) noexcept { std::free(pointer); }
@@ -31,13 +35,7 @@ void* operator new[](std::size_t size) { return ::operator new(size); }
 void operator delete[](void* pointer) noexcept { ::operator delete(pointer); }
 void operator delete(void* pointer, std::size_t) noexcept { ::operator delete(pointer); }
 void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete(pointer); }
-void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
-  try {
-    return ::operator new(size);
-  } catch (...) {
-    return nullptr;
-  }
-}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return allocate(size); }
 void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept {
   return ::operator new(size, tag);
 }

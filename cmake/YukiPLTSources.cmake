@@ -13,7 +13,31 @@ set(YUKIPLT_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/session.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/memory.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/maps_cache.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/maps_snapshot.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/fork.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/registry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/rules.cpp"
 )
+
+# Keep the same compiler contract for the parsers in production and SDK tests.
+function(yukiplt_configure_parsers)
+    get_property(configured DIRECTORY PROPERTY YUKIPLT_PARSERS_CONFIGURED)
+    if(configured)
+        return()
+    endif()
+    set(parsers
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/elf.cpp"
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/maps_snapshot.cpp")
+    set_property(SOURCE ${parsers} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
+    set_property(SOURCE ${parsers} APPEND PROPERTY COMPILE_DEFINITIONS YUKIPLT_REQUIRE_NO_EXCEPTIONS=1)
+    set_property(DIRECTORY PROPERTY YUKIPLT_PARSERS_CONFIGURED TRUE)
+endfunction()
+
+# Source embedders may still call the original helper in a child directory.
+function(yukiplt_configure_elf_parser)
+    yukiplt_configure_parsers()
+endfunction()
+
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+    yukiplt_configure_parsers()
+endif()

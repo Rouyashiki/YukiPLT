@@ -35,13 +35,7 @@ template <class T>
 yukiplt::Result<T> empty_result(bool function) {
   assert(function_rows == function);
   ++calls.results;
-  if (calls.fail_result) {
-#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
-    return yukiplt::Error::Make(yukiplt::ErrorCode::kOutOfMemory);
-#else
-    throw std::bad_alloc();
-#endif
-  }
+  if (calls.fail_result) return yukiplt::Error::Make(yukiplt::ErrorCode::kOutOfMemory);
   return T{};
 }
 }  // namespace
@@ -78,22 +72,22 @@ namespace yukiplt {
 // The vector destructor references this symbol even when its size is zero.
 HookHandle::~HookHandle() { std::abort(); }
 
-Result<HookPlan> build_hook_plan(const HookTarget*, size_t count, size_t* failed) {
+Result<HookPlan> v2::build_hook_plan(const HookTarget*, size_t count, size_t* failed) {
   assert(count == 1 && failed);
   *failed = SIZE_MAX;
   return empty_result<HookPlan>(false);
 }
-Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget*, size_t count,
-                                                  size_t* failed) {
+Result<FunctionHookPlan> v2::build_function_hook_plan(const FunctionHookTarget*, size_t count,
+                                                      size_t* failed) {
   assert(count == 1 && failed);
   *failed = SIZE_MAX;
   return empty_result<FunctionHookPlan>(true);
 }
-Result<HookSession> prepare_session(const HookPlan& plan) {
+Result<HookSession> v2::prepare_session(const HookPlan& plan) {
   assert(plan.targets().empty());
   return empty_result<HookSession>(false);
 }
-Result<FunctionHookSession> prepare_function_session(const FunctionHookPlan& plan) {
+Result<FunctionHookSession> v2::prepare_function_session(const FunctionHookPlan& plan) {
   assert(plan.targets().empty());
   return empty_result<FunctionHookSession>(true);
 }

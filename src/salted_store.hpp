@@ -7,7 +7,6 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -40,7 +39,7 @@ class SaltedStore {
   }
 
  private:
-  std::mutex mutex_;
+  CheckedMutex mutex_;
   std::optional<T> storage_;
   std::atomic<T*> published_{nullptr};
 };

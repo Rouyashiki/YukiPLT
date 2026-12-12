@@ -9,9 +9,6 @@
 #include <cstring>
 #include <limits>
 #include <new>
-#if defined(__cpp_exceptions)
-#include <stdexcept>
-#endif
 #include <type_traits>
 #include <utility>
 
@@ -163,38 +160,6 @@ inline Error with_cause(Error error, ErrorCause value, CauseContext* cause = nul
 /// The cause to report for a final `error`: the noted cause when it is one of
 /// the causes `error.code` can have, otherwise the code's default cause.
 ErrorCause resolve_cause(const Error& error, ErrorCause noted) noexcept;
-
-#if defined(__cpp_exceptions)
-// Map contained exceptions: bad_alloc to OutOfMemory, length_error to
-// IntegerOverflow, others to UnsupportedFormat with InternalException.
-// Host callbacks use OutOfMemory or UnsupportedFormat with HostCallback.
-
-enum class ExceptionOrigin { kInternal, kHostCallback };
-
-/// Map the exception currently being handled.  Call only inside a catch block.
-inline Error current_exception_error(ExceptionOrigin origin = ExceptionOrigin::kInternal,
-                                     CauseContext* cause = nullptr) noexcept {
-  try {
-    throw;
-  } catch (const std::bad_alloc&) {
-    const auto error = Error::Make(ErrorCode::kOutOfMemory);
-    return origin == ExceptionOrigin::kHostCallback
-               ? with_cause(error, ErrorCause::kHostCallback, cause)
-               : error;
-  } catch (const std::length_error&) {
-    if (origin == ExceptionOrigin::kHostCallback)
-      return with_cause(Error::Make(ErrorCode::kUnsupportedFormat), ErrorCause::kHostCallback,
-                        cause);
-    return Error::Make(ErrorCode::kIntegerOverflow);
-  } catch (...) {
-    return with_cause(Error::Make(ErrorCode::kUnsupportedFormat),
-                      origin == ExceptionOrigin::kHostCallback ? ErrorCause::kHostCallback
-                                                               : ErrorCause::kInternalException,
-                      cause);
-  }
-}
-
-#endif  // defined(__cpp_exceptions)
 
 // Per-operation work limits, shared across selected sources and candidate images.
 // Bytes count cumulative logical records/index payloads/text copied, including

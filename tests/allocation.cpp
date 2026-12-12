@@ -12,6 +12,7 @@
 #include "memory.hpp"
 #include "overrides.hpp"
 #include "registry.hpp"
+#include "result_storage.hpp"
 #include "system_images.hpp"
 #include "versioned_elf.hpp"
 #include "yukiplt.h"
@@ -213,16 +214,13 @@ struct RuleOomFixture {
     return {image.load_bias(), image.phdr_table(), image.phdr_count, 0xAB};
   }
   uintptr_t slot() const { return image.got_slot_addr(0); }
-  static yukiplt::Result<std::vector<yukiplt::NamedImage>> enumerate(
-      const yukiplt::ImageSelector&) {
-    try {
-      std::vector<yukiplt::NamedImage> out;
-      out.push_back({current->view(), current->path});
-      if (++current->enumerate_calls == 2 && current->fail_second_cache) fail_after = 0;
-      return out;
-    } catch (const std::bad_alloc&) {
-      return yukiplt::Error::Make(yukiplt::ErrorCode::kOutOfMemory);
-    }
+  static Result<detail::ResultRows<NamedImage>> enumerate(const ImageSelector&) {
+    detail::ResultRows<NamedImage> out;
+    auto named = detail::own_image(current->view(), current->path);
+    if (!named) return named.error();
+    if (auto error = detail::append_row(out, std::move(named).value())) return error;
+    if (++current->enumerate_calls == 2 && current->fail_second_cache) fail_after = 0;
+    return out;
   }
 };
 RuleOomFixture* RuleOomFixture::current = nullptr;

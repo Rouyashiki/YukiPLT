@@ -16,9 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <exception>
 #include <mutex>
-#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -34,6 +32,7 @@ static long dispatcher_test_syscall(long number, unsigned* address, int operatio
 #include "memory.hpp"
 #include "overrides.hpp"
 #include "registry.hpp"
+#include "result_storage.hpp"
 #include "system_images.hpp"
 #include "yukiplt.h"
 #include "yukiplt.hpp"
@@ -686,18 +685,21 @@ struct RulesFixture : testing::Test {
     return images.back();
   }
 
-  static Result<std::vector<NamedImage>> enumerate(const ImageSelector& selector) {
+  static Result<detail::ResultRows<NamedImage>> enumerate(const ImageSelector& selector) {
     ++current->enumeration_calls;
     if (selector.name && current->failed_filter == selector.name)
       return Error::Make(ErrorCode::kOutOfMemory);
     if (current->enumeration_error != ErrorCode::kSuccess)
       return Error::Make(current->enumeration_error);
-    std::vector<NamedImage> out;
+    detail::ResultRows<NamedImage> out;
     for (const auto& image : current->images) {
       bool match = selector.match == ImageMatch::kMainExecutable ||
                    (selector.match == ImageMatch::kBasename && selector.name != nullptr &&
                     image.path == selector.name);
-      if (match) out.push_back({image.view(), image.path});
+      if (!match) continue;
+      auto named = detail::own_image(image.view(), image.path);
+      if (!named) return named.error();
+      if (auto error = detail::append_row(out, std::move(named).value())) return error;
     }
     if (out.empty()) return Error::Make(ErrorCode::kImageNotFound);
     return out;
@@ -802,11 +804,12 @@ TEST(Diagnostics, CandidateCallbackCannotLeakItsNestedFailureCause) {
   test::ElfBuilder builder;
   builder.add_symbol("alpha", 1).set_symbol_undefined(1).add_jump_slot(1);
   auto image = builder.build();
-  NamedImage named{{image.load_bias(), image.phdr_table(), image.phdr_count, 0x765}, "custom"};
+  NamedImage named{{image.load_bias(), image.phdr_table(), image.phdr_count, 0x765}, {}};
+  ASSERT_TRUE(detail::assign_text(named.path, "custom").ok());
   CandidateSelection selection;
   selection.sources = kSourceJmprel;
   selection.types = kTypeJumpSlot;
-  selection.predicate = [](const FunctionCandidate&, void*) -> Result<bool> {
+  selection.predicate = [](const FunctionCandidate&, void*) noexcept -> Result<bool> {
     void* original = nullptr;
     HookRequest requests[] = {{"one", reinterpret_cast<void*>(1), &original},
                               {"two", reinterpret_cast<void*>(2), &original}};
@@ -1018,21 +1021,23 @@ namespace {
 TEST(MultithreadFork, DispatcherFailurePreservesSubscription) {
   ASSERT_EQ(dispatcher_init(), 0);
   auto config = dispatcher_config();
-  config.subscribe = [](void*, const yukiplt_c_fork_callbacks*, uint64_t*) { return ENOMEM; };
-  EXPECT_EQ(enable_atfork(config).sys_errno, ENOMEM);
-  config.subscribe = [](void*, const yukiplt_c_fork_callbacks*, uint64_t*) -> int {
-    throw std::bad_alloc();
+  config.subscribe = [](void*, const yukiplt_c_fork_callbacks*, uint64_t*) noexcept {
+    return ENOMEM;
   };
-  EXPECT_EQ(enable_atfork(config).code, ErrorCode::kOutOfMemory);
+  const auto rejected = enable_atfork(config);
+  EXPECT_EQ(rejected.code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(rejected.sys_errno, ENOMEM);
   config = dispatcher_config();
   bool fail = true;
   config.context = &fail;
-  config.unsubscribe_and_drain = [](void* context, uint64_t token) -> int {
-    if (*static_cast<bool*>(context)) throw std::bad_alloc();
+  config.unsubscribe_and_drain = [](void* context, uint64_t token) noexcept -> int {
+    if (*static_cast<bool*>(context)) return ENOMEM;
     return dispatcher_unsubscribe(nullptr, token);
   };
   ASSERT_TRUE(enable_atfork(config).ok());
-  EXPECT_EQ(disable_atfork().code, ErrorCode::kOutOfMemory);
+  const auto retained = disable_atfork();
+  EXPECT_EQ(retained.code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(retained.sys_errno, ENOMEM);
   ForkStatus status{};
   status.struct_size = sizeof(status);
   ASSERT_TRUE(fork_status(status).ok());
@@ -1415,6 +1420,60 @@ TEST(MultithreadFork, OverlappingPrepareParentKeepsDrainingUntilLastParent) {
   cb.parent(cb.context);
   EXPECT_EQ(fork_phase(YUKIPLT_C_FORK_READY), 0);
   EXPECT_TRUE(disable_atfork().ok());
+}
+
+TEST(MultithreadFork, ManualForkResetsFailedTargetPopulatesReportAndFailsClosedStats) {
+  yukiplt_c_rules c_rules{};
+  ASSERT_EQ(yukiplt_c_rules_create(&c_rules).code, YUKIPLT_C_SUCCESS);
+  RuleSet rules;
+  const NativeElfPhdr empty_phdr{};
+  const ImageView dummy_view{0, &empty_phdr, 1, 1};
+  const HookTarget h_target{dummy_view, {"x"}, reinterpret_cast<void*>(uintptr_t{0xA000}), nullptr};
+  const FunctionHookTarget f_target{dummy_view,
+                                    {{{"x"}}, reinterpret_cast<void*>(uintptr_t{0xA000}), nullptr}};
+  ASSERT_TRUE(prepare_fork().ok());
+  size_t failed = 42;
+  auto h_plan = build_hook_plan(&h_target, 1, &failed);
+  EXPECT_FALSE(h_plan);
+  EXPECT_EQ(h_plan.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(failed, ~size_t{0});
+  failed = 42;
+  auto f_plan = build_function_hook_plan(&f_target, 1, &failed);
+  EXPECT_FALSE(f_plan);
+  EXPECT_EQ(f_plan.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(failed, ~size_t{0});
+  {
+    RuleOperationReport report;
+    auto summary = rules.refresh(report);
+    EXPECT_EQ(summary.failed, 1u);
+    EXPECT_EQ(report.preparation_error.code, ErrorCode::kInvalidArgument);
+    summary = rules.notify_loaded(dummy_view, "a.so", report);
+    EXPECT_EQ(summary.failed, 1u);
+    EXPECT_EQ(report.preparation_error.code, ErrorCode::kInvalidArgument);
+    summary = rules.release_image(dummy_view, report);
+    EXPECT_EQ(summary.failed, 1u);
+    EXPECT_EQ(report.preparation_error.code, ErrorCode::kInvalidArgument);
+    summary = rules.notify_unloading(dummy_view, report);
+    EXPECT_EQ(summary.failed, 1u);
+    EXPECT_EQ(report.preparation_error.code, ErrorCode::kInvalidArgument);
+    summary = rules.remove_rule(1, report);
+    EXPECT_EQ(summary.failed, 1u);
+    EXPECT_EQ(report.preparation_error.code, ErrorCode::kInvalidArgument);
+    summary = rules.unhook(report);
+    EXPECT_EQ(summary.failed, 1u);
+    EXPECT_EQ(report.preparation_error.code, ErrorCode::kInvalidArgument);
+    summary = rules.abandon(report);
+    EXPECT_EQ(summary.failed, 1u);
+    EXPECT_EQ(report.preparation_error.code, ErrorCode::kInvalidArgument);
+  }
+  Error stat_err;
+  (void)rules.statistics(stat_err);
+  EXPECT_EQ(stat_err.code, ErrorCode::kInvalidArgument);
+  yukiplt_c_rules_statistics c_stats{};
+  EXPECT_EQ(yukiplt_c_rules_get_statistics(&c_rules, &c_stats).code, YUKIPLT_C_INVALID_ARGUMENT);
+  EXPECT_NE(yukiplt_c_rules_destroy(&c_rules).code, YUKIPLT_C_SUCCESS);
+  ASSERT_TRUE(after_fork_parent().ok());
+  EXPECT_EQ(yukiplt_c_rules_destroy(&c_rules).code, YUKIPLT_C_SUCCESS);
 }
 }  // namespace
 

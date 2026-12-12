@@ -26,7 +26,7 @@
 #include <algorithm>
 #include <limits>
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Scratch storage must be compiled with -fno-exceptions"
 #endif
 
@@ -237,8 +237,8 @@ size_t page_size() noexcept {
 }
 // Operation lock
 
-std::mutex& op_mutex() noexcept {
-  static NoDestructor<std::mutex> m;
+CheckedMutex& op_mutex() noexcept {
+  static NoDestructor<CheckedMutex> m;
   return m.get();
 }
 // System platform operations

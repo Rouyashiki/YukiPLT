@@ -8,10 +8,6 @@
 #include <cerrno>
 #include <cstdint>
 #include <mutex>
-#if defined(__cpp_exceptions)
-#include <new>
-#include <stdexcept>
-#endif
 
 #include "common.hpp"
 #include "registry_access.hpp"
@@ -20,11 +16,6 @@
 namespace {
 using yukiplt::Error;
 using yukiplt::ErrorCode;
-#if defined(__cpp_exceptions)
-static_assert(!yukiplt::detail::kCheckedResults);
-#else
-static_assert(yukiplt::detail::kCheckedResults);
-#endif
 int lock_failure = 0;
 int random_failure = EIO;
 int random_calls = 0;
@@ -41,11 +32,6 @@ int trim_calls = 0;
 namespace yukiplt {
 Result<ImageView> image_from_soname(const char*) {
   ++lookup_calls;
-#if defined(__cpp_exceptions)
-  if (lookup_failure.code == ErrorCode::kOutOfMemory) throw std::bad_alloc{};
-  if (lookup_failure.code == ErrorCode::kIntegerOverflow) throw std::length_error("fixture");
-  if (lookup_failure.code == ErrorCode::kUnsupportedFormat) throw 7;
-#endif
   if (lookup_failure) return lookup_failure;
   return ImageView{17, &header, 1, 29};
 }

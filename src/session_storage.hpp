@@ -20,7 +20,7 @@ template <typename Target, typename Row, typename Group>
                                       const ResultRows<ResultText>& paths, ResultRows<Row>& rows,
                                       ResultRows<Group>& groups,
                                       ResultRows<ResultText>& names) noexcept {
-  return contain_sdk_errors([&]() noexcept(kCheckedResults) -> Error {
+  return checked_call([&]() noexcept -> Error {
     ResultRows<Row> pending;
     ResultRows<Group> images;
     ResultRows<ResultText> copies;

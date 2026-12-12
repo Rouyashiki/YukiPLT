@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstring>
 #include <utility>
-#include <vector>
 
 #include "c_api.hpp"
 #include "small_vec.hpp"

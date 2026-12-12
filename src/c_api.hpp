@@ -44,28 +44,6 @@ yukiplt_c_error checked_boundary(F&& call) noexcept {
   if (Error e = process_entry()) return converted(e);
   return converted(call());
 }
-#if defined(__cpp_exceptions)
-template <typename F>
-yukiplt_c_error boundary(F&& call, CauseContext* cause = nullptr) noexcept {
-  if (Error e = process_entry()) return converted(e);
-  try {
-    return converted(call());
-  } catch (...) {
-    return converted(current_exception_error(ExceptionOrigin::kInternal, cause));
-  }
-}
-#endif
-#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
-template <typename F>
-yukiplt_c_error result_boundary(F&& call, CauseContext* = nullptr) noexcept {
-  return checked_boundary(call);
-}
-#elif defined(__cpp_exceptions)
-template <typename F>
-yukiplt_c_error result_boundary(F&& call, CauseContext* cause = nullptr) noexcept {
-  return boundary(call, cause);
-}
-#endif
 inline ImageView image(const yukiplt_c_image& v) noexcept {
   return {v.load_bias, static_cast<const NativeElfPhdr*>(v.program_headers), v.program_header_count,
           v.instance_token};

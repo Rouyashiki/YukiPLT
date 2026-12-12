@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <utility>
 
@@ -152,7 +151,7 @@ class ObjectTable {
     return Error::Ok();
   }
 
-  std::mutex mutex_;
+  CheckedMutex mutex_;
   const uint64_t salt_;
   uint64_t next_;
   std::unique_ptr<Node*[]> buckets_;

@@ -2,7 +2,21 @@
 
 YukiPLT is unreleased. Rebuild all C++ callers with matching public headers,
 compiler, NDK and standard-library configuration. Private members affect
-by-value object storage; mixing layouts can overwrite caller memory.
+by-value object storage. Mixing layouts can overwrite caller memory.
+
+All C++ builds use checked, move-only storage for owned text and rows.
+`YUKIPLT_CPP_STORAGE_ABI_VERSION` is 2. The inline namespace `yukiplt::v2`
+distinguishes the owning types and their producers from the earlier STL ABI,
+including functions whose return types would otherwise share a linker name.
+Recompile callers and their dependencies together. Old objects referencing
+these entries will fail to link. There is no second runtime or exception mode.
+
+Existing `yukiplt::HookSession` spelling selects `yukiplt::v2::HookSession`.
+Use `const auto&` or `const yukiplt::ResultRows<yukiplt::SessionTargetResult>&`
+for `session.targets()`. Replace throwing `.at(i)` with `.try_at(i)` and check
+for a null pointer before accessing the row. Both references and pointers
+borrow storage from the session. C++ candidate predicates must be `noexcept`
+and report errors through `Result<bool>`.
 
 On RISC-V64, inspection returns `UnsupportedFormat` if a readable ELF header's
 floating-point ABI or reduced-register flag (`EF_RISCV_RVE`) differs from the

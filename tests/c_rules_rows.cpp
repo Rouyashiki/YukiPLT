@@ -17,7 +17,7 @@
 #include "yukiplt.hpp"
 
 namespace {
-enum class Outcome { kEmpty, kEvents, kPreparationError, kException };
+enum class Outcome { kEmpty, kEvents, kPreparationError };
 struct Calls {
   size_t fail_at = 0;
   size_t checked = 0;
@@ -26,6 +26,7 @@ struct Calls {
 };
 thread_local Calls calls;
 thread_local size_t live = 0;
+bool fail_statistics = false;
 Outcome outcome = Outcome::kEmpty;
 const yukiplt_c_rule_report* output = nullptr;
 yukiplt::RuleOperationReport prepared;
@@ -91,7 +92,18 @@ namespace yukiplt {
 // are registered. An element destructor would mean the set was not empty.
 HookHandle::~HookHandle() { std::abort(); }
 RuleSet::~RuleSet() = default;
-RuleSetStatistics RuleSet::statistics() const noexcept { return {}; }
+RuleSetStatistics RuleSet::statistics(Error& admission_error) const noexcept {
+  if (fail_statistics) {
+    admission_error = Error::Make(ErrorCode::kForkInProgress);
+    return {};
+  }
+  admission_error = Error::Ok();
+  return {};
+}
+RuleSummary RuleSet::notify_loaded_cached(MapsCache&, const ImageView&, const char*,
+                                          RuleOperationReport&) {
+  return {};
+}
 
 RuleSummary RuleSet::refresh(RuleOperationReport& report) {
   assert(output && output->token);
@@ -105,9 +117,6 @@ RuleSummary RuleSet::refresh(RuleOperationReport& report) {
     report.preparation_error = Error::Sys(ErrorCode::kOutOfMemory, ENOMEM);
     return {0, 0, 1, 0};
   }
-#if !defined(YUKIPLT_EMBEDDED) || !YUKIPLT_EMBEDDED
-  if (outcome == Outcome::kException) throw std::bad_alloc();
-#endif
   return {};
 }
 }  // namespace yukiplt
@@ -235,14 +244,24 @@ int main() {
   }
   run(Outcome::kPreparationError);
   run(Outcome::kEmpty);
-#if !defined(YUKIPLT_EMBEDDED) || !YUKIPLT_EMBEDDED
-  run(Outcome::kException);
-  run(Outcome::kEmpty);
-#endif
   // The error and its empty event list must outlive the originating set.
   run(Outcome::kPreparationError, 0, true);
   assert(!yukiplt_c_rules_create(&rules).code && rules.token);
   prepare_events();
   // run resets the allocation counters and destroys the set before copying.
   run(Outcome::kEvents, 0, true);
+
+  assert(!yukiplt_c_rules_create(&rules).code && rules.token);
+  const yukiplt_c_maps_cache bad_cache{0};
+  const yukiplt_c_image img{};
+  assert(yukiplt_c_rules_notify_loaded_cached(&bad_cache, &rules, &img, nullptr, &report).code ==
+         YUKIPLT_C_NULL_POINTER);
+  assert(!report.token);
+  fail_statistics = true;
+  yukiplt_c_rules_statistics stats{};
+  assert(yukiplt_c_rules_get_statistics(&rules, &stats).code == YUKIPLT_C_FORK_IN_PROGRESS);
+  assert(yukiplt_c_rules_destroy(&rules).code != YUKIPLT_C_SUCCESS && rules.token);
+  fail_statistics = false;
+  assert(!yukiplt_c_rules_get_statistics(&rules, &stats).code);
+  assert(!yukiplt_c_rules_destroy(&rules).code && !rules.token && live == baseline);
 }

@@ -14,7 +14,7 @@
 #include "yukiplt.h"
 #include "yukiplt.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Embedded C API must be compiled with -fno-exceptions"
 #endif
 
@@ -252,7 +252,7 @@ yukiplt_c_error guarded(const detail::AdmittedOperation& admission, Function fun
     if (diagnostic) diagnostic->cause = ErrorCause::kForkProtocol;
     return converted(e);
   }
-  return converted(detail::contain_sdk_errors(function));
+  return converted(function());
 }
 }  // namespace
 

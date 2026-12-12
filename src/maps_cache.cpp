@@ -8,9 +8,8 @@
 
 #include "checked_lock.hpp"
 #include "registry_access.hpp"
-#include "sdk_compat.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Maps cache must be compiled with -fno-exceptions"
 #endif
 
@@ -43,7 +42,8 @@ Error update_snapshot(detail::MapsCacheOwner& state, Feed feed) noexcept {
   detail::MapsCacheState staging;
   detail::MapsCacheOwner initial;
   if (!state) {
-    if (Error e = detail::make_cache_owner(initial)) return e;
+    initial = detail::try_make_shared<detail::MapsCacheState>();
+    if (!initial) return Error::Make(ErrorCode::kOutOfMemory);
   }
   auto& next = initial ? *initial : staging;
   detail::SnapshotParser parser(next);

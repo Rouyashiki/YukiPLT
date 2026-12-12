@@ -16,9 +16,8 @@ namespace yukiplt::detail {
 
 enum class SmallVecStatus { kOk, kOutOfMemory, kIntegerOverflow };
 
-struct SmallVecNoExceptions {
-  static constexpr bool kCanThrow = false;
-};
+// Retain the original storage specialization in C++ symbol names.
+struct SmallVecNoExceptions {};
 
 namespace array_storage {
 template <typename T, std::size_t N>
@@ -37,26 +36,21 @@ struct InlineBuffer<T, 0> {
 };
 }  // namespace array_storage
 
-// Storage failures are returned before consuming arguments. In exception-enabled
-// callers, exceptions from T propagate after the partial result is destroyed.
-// In-place construction cannot undo side effects on its arguments. During growth,
-// use aliased subobjects read-only if construction or relocation can throw.
+// Storage failure leaves the original elements and arguments intact.
 template <typename T, std::size_t N, typename Policy>
 class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
   using array_storage::InlineBuffer<T, N>::inline_data;
   using Status = SmallVecStatus;
   using Size = std::size_t;
   template <typename U>
-  using EnableCopy = std::enable_if_t<
-      std::is_same_v<T, U> && (Policy::kCanThrow || std::is_nothrow_copy_constructible_v<T>), int>;
-  static constexpr bool kNoThrowRelocation =
-      std::is_nothrow_move_constructible_v<T> || std::is_nothrow_copy_constructible_v<T>;
-  static constexpr Size kMaxSize = std::numeric_limits<std::ptrdiff_t>::max() / sizeof(T);
+  using EnableCopy =
+      std::enable_if_t<std::is_same_v<T, U> && std::is_nothrow_copy_constructible_v<U>, int>;
+  static_assert(std::is_same_v<Policy, SmallVecNoExceptions>);
+  static constexpr Size kMaxSize = (std::numeric_limits<std::ptrdiff_t>::max)() / sizeof(T);
   static_assert(N <= kMaxSize);
   static_assert(std::is_nothrow_destructible_v<T>);
-  static_assert(std::is_nothrow_move_constructible_v<T> || std::is_copy_constructible_v<T>,
-                "Growth requires nonthrowing move or a copy constructor");
-  static_assert(Policy::kCanThrow || kNoThrowRelocation, "Relocation must not throw");
+  static_assert(std::is_nothrow_move_constructible_v<T> || std::is_nothrow_copy_constructible_v<T>,
+                "Growth requires a nonthrowing move or copy constructor");
 
  public:
   SmallVecStorage() noexcept = default;
@@ -64,25 +58,16 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
 
   SmallVecStorage(const SmallVecStorage&) = delete;
   SmallVecStorage& operator=(const SmallVecStorage&) = delete;
-  SmallVecStorage(SmallVecStorage&& other) noexcept(kNoThrowRelocation) : SmallVecStorage() {
-    take(other);
-  }
+  SmallVecStorage(SmallVecStorage&& other) noexcept : SmallVecStorage() { take(other); }
 
-  SmallVecStorage& operator=(SmallVecStorage&& other) noexcept(kNoThrowRelocation) {
+  SmallVecStorage& operator=(SmallVecStorage&& other) noexcept {
     if (this == &other) return *this;
-    if constexpr (!kNoThrowRelocation) {
-      if (!other.heap_) {
-        Policy::check(try_copy_from(other));
-        other.clear();
-        return *this;
-      }
-    }
     reset();
     take(other);
     return *this;
   }
 
-  [[nodiscard]] Status try_reserve(Size n) noexcept(kNoThrowRelocation) {
+  [[nodiscard]] Status try_reserve(Size n) noexcept {
     if (n <= capacity()) return Status::kOk;
     if (n > kMaxSize) return Status::kIntegerOverflow;
     Pending next(n);
@@ -93,20 +78,18 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
   }
 
   template <typename U = T, EnableCopy<U> = 0>
-  [[nodiscard]] Status try_push_back(const T& value) noexcept(
-      kNoThrowRelocation && std::is_nothrow_copy_constructible_v<T>) {
+  [[nodiscard]] Status try_push_back(const T& value) noexcept {
     return try_emplace_back(value);
   }
 
-  [[nodiscard]] Status try_push_back(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) {
-    return try_emplace_back(std::move(value));
+  [[nodiscard]] Status try_push_back(T&& value) noexcept {
+    return try_emplace_back(std::move_if_noexcept(value));
   }
 
   // Copy a contiguous range, including a subrange of the current elements.
   // A zero count accepts nullptr. The limit bounds both the size and new allocations.
   template <typename U = T, EnableCopy<U> = 0>
-  [[nodiscard]] Status try_append(const T* source, Size count, Size limit = kMaxSize) noexcept(
-      std::is_nothrow_copy_constructible_v<T>) {
+  [[nodiscard]] Status try_append(const T* source, Size count, Size limit = kMaxSize) noexcept {
     if (count == 0) return Status::kOk;
     if (limit > kMaxSize) limit = kMaxSize;
     if (size_ > limit || count > limit - size_) return Status::kIntegerOverflow;
@@ -121,11 +104,10 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
     Pending next(n);
     if (!next.data) return Status::kOutOfMemory;
     if constexpr (std::is_nothrow_move_constructible_v<T> && !std::is_trivially_copyable_v<T>) {
-      // Finish the potentially throwing copy while aliased sources are intact.
+      // Copy the tail before moving any aliased source elements.
       std::uninitialized_copy_n(source, count, next.data + size_);
       for (auto& value : *this) next.append(std::move(value));
     } else {
-      // A failed tail copy destroys its partial range. Pending owns the prefix.
       if (size_) std::uninitialized_copy_n(std::as_const(*this).data(), size_, next.data);
       next.size = size_;
       std::uninitialized_copy_n(source, count, next.data + size_);
@@ -135,11 +117,9 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
     return Status::kOk;
   }
 
-  template <
-      typename... Args,
-      std::enable_if_t<Policy::kCanThrow || std::is_nothrow_constructible_v<T, Args&&...>, int> = 0>
-  [[nodiscard]] Status try_emplace_back(Args&&... args) noexcept(
-      kNoThrowRelocation && std::is_nothrow_constructible_v<T, Args&&...>) {
+  template <typename... Args,
+            std::enable_if_t<std::is_nothrow_constructible_v<T, Args&&...>, int> = 0>
+  [[nodiscard]] Status try_emplace_back(Args&&... args) noexcept {
     if (size_ < capacity()) {
       construct_in_place(std::forward<Args>(args)...);
       return Status::kOk;
@@ -148,48 +128,23 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
     const Size n = size_ == 0 ? 1 : (size_ > kMaxSize / 2 ? kMaxSize : size_ * 2);
     Pending next(n);
     if (!next.data) return Status::kOutOfMemory;
-    if constexpr (std::is_nothrow_move_constructible_v<T> ||
-                  (kNoThrowRelocation && std::is_nothrow_constructible_v<T, Args&&...>)) {
-      // Consume aliased arguments before relocating their enclosing elements.
-      ::new (static_cast<void*>(next.data + size_)) T(std::forward<Args>(args)...);
-      for (auto& value : *this) next.append(std::move_if_noexcept(value));
-      ++next.size;
-    } else {
-      // Finish all potentially throwing copies before consuming any arguments.
-      for (const auto& value : *this) next.append(value);
-      next.append(staged_argument(next, std::forward<Args>(args))...);
-    }
+    // Consume aliased arguments before relocating their enclosing elements.
+    ::new (static_cast<void*>(next.data + size_)) T(std::forward<Args>(args)...);
+    for (auto& value : *this) next.append(std::move_if_noexcept(value));
+    ++next.size;
     commit(next, n);
     return Status::kOk;
   }
 
   template <typename U = T, EnableCopy<U> = 0>
-  [[nodiscard]] Status try_copy_from(const SmallVecStorage& other) noexcept(
-      std::is_nothrow_copy_constructible_v<T>) {
+  [[nodiscard]] Status try_copy_from(const SmallVecStorage& other) noexcept {
     if (this == &other) return Status::kOk;
-    if (other.empty() || (std::is_nothrow_copy_constructible_v<T> && other.size_ <= capacity())) {
+    if (other.size_ <= capacity()) {
       clear();
-      for (const auto& value : other) {
-        ::new (static_cast<void*>(data() + size_)) T(value);
-        ++size_;
-      }
+      if (other.size_) append_in_place(other.data(), other.size_);
       return Status::kOk;
     }
-    if (other.size_ <= N && (empty() || heap_)) {
-      Pending next(inline_data());
-      for (const auto& value : other) next.append(value);
-      commit(next, N);
-      return Status::kOk;
-    }
-    if constexpr (!std::is_nothrow_copy_constructible_v<T> && kNoThrowRelocation) {
-      if (other.size_ <= N) {
-        SmallVecStorage tmp;
-        const auto status = tmp.try_copy_from(other);
-        if (status == Status::kOk) *this = std::move(tmp);
-        return status;
-      }
-    }
-    const Size n = other.size_ < N ? N : other.size_;
+    const Size n = other.size_;
     Pending next(n);
     if (!next.data) return Status::kOutOfMemory;
     for (const auto& value : other) next.append(value);
@@ -212,6 +167,8 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
 
   [[nodiscard]] T& operator[](Size i) noexcept { return data()[i]; }
   [[nodiscard]] const T& operator[](Size i) const noexcept { return data()[i]; }
+  [[nodiscard]] T* try_at(Size i) noexcept { return i < size_ ? data() + i : nullptr; }
+  [[nodiscard]] const T* try_at(Size i) const noexcept { return i < size_ ? data() + i : nullptr; }
   [[nodiscard]] T* begin() noexcept { return data(); }
   [[nodiscard]] T* end() noexcept { return size_ ? data() + size_ : data(); }
   [[nodiscard]] const T* begin() const noexcept { return data(); }
@@ -249,7 +206,7 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
   template <
       typename U = T,
       std::enable_if_t<std::is_same_v<T, U> && std::is_nothrow_default_constructible_v<U>, int> = 0>
-  [[nodiscard]] Status try_resize(Size n) noexcept(kNoThrowRelocation) {
+  [[nodiscard]] Status try_resize(Size n) noexcept {
     if (n > size_) {
       const auto status = try_reserve(n);
       if (status != Status::kOk) return status;
@@ -281,41 +238,30 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
   }
 
   struct Pending {
-    explicit Pending(Size n) noexcept : data(allocate(n)), owned(true) {}
-    explicit Pending(T* storage) noexcept : data(storage), owned(false) {}
+    explicit Pending(Size n) noexcept : data(allocate(n)) {}
     Pending(const Pending&) = delete;
     Pending& operator=(const Pending&) = delete;
     ~Pending() {
       if constexpr (!std::is_trivially_destructible_v<T>) {
         while (size) std::launder(data + --size)->~T();
       }
-      if (owned) release(data);
+      release(data);
     }
 
     template <typename... Args>
-    void append(Args&&... args) {
+    void append(Args&&... args) noexcept {
+      static_assert(std::is_nothrow_constructible_v<T, Args&&...>);
       ::new (static_cast<void*>(data + size)) T(std::forward<Args>(args)...);
       ++size;
     }
 
     T* data;
-    bool owned;
     Size size = 0;
   };
 
-  template <typename U>
-  U&& staged_argument(Pending& next, U&& value) noexcept {
-    if constexpr (std::is_same_v<U, T>) {
-      for (Size i = 0; i < size_; ++i) {
-        if (std::addressof(value) == data() + i) return std::move(next.data[i]);
-      }
-    }
-    return std::forward<U>(value);
-  }
-
   void commit(Pending& next, Size capacity) noexcept {
     reset();
-    if (next.owned) heap_ = std::exchange(next.data, nullptr);
+    heap_ = std::exchange(next.data, nullptr);
     size_ = std::exchange(next.size, 0);
     capacity_ = capacity;
   }
@@ -325,7 +271,7 @@ class SmallVecStorage : private array_storage::InlineBuffer<T, N> {
     release(std::exchange(heap_, nullptr));
   }
 
-  void take(SmallVecStorage& other) noexcept(kNoThrowRelocation) {
+  void take(SmallVecStorage& other) noexcept {
     if (other.heap_) {
       heap_ = std::exchange(other.heap_, nullptr);
       size_ = std::exchange(other.size_, 0);

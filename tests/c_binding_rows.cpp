@@ -41,7 +41,6 @@ constexpr yukiplt::NativeElfPhdr headers[2]{};
 constexpr char paths[] = "alpha\0\0x\0y";
 constexpr std::size_t count = 3;
 
-#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
 Bindings make_bindings(std::size_t size) {
   Bindings rows;
   assert(rows.try_resize(size) == yukiplt::detail::SmallVecStatus::kOk);
@@ -50,10 +49,6 @@ Bindings make_bindings(std::size_t size) {
 void set_path(RuleBinding& row, std::string_view path) {
   assert(row.path.try_assign(path) == yukiplt::detail::SmallVecStatus::kOk);
 }
-#else
-Bindings make_bindings(std::size_t size) { return Bindings(size); }
-void set_path(RuleBinding& row, std::string_view path) { row.path.assign(path); }
-#endif
 
 Bindings records() {
   auto result = make_bindings(count);

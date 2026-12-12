@@ -10,7 +10,7 @@
 #include "result_storage.hpp"
 #include "yukiplt.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Embedded C metadata must be compiled with -fno-exceptions"
 #endif
 
@@ -86,7 +86,7 @@ yukiplt_c_error yukiplt_c_find_images(const yukiplt_c_image_selector* selected,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!selected || !out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token || selected->struct_size != sizeof(*selected) ||
         selected->match > YUKIPLT_C_IMAGE_BIAS)
@@ -102,7 +102,7 @@ yukiplt_c_error yukiplt_c_find_image_containing(const void* address,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token) return invalid();
     return save(find_image_containing(address), out);
@@ -115,7 +115,7 @@ yukiplt_c_error yukiplt_c_inspect_imports(const yukiplt_c_image* view, uint32_t 
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+  return checked_boundary([&]() noexcept {
     return view ? inspect_snapshot(image(*view), nullptr, kind, sources, out)
                 : Error::Make(ErrorCode::kNullPointer);
   });
@@ -127,7 +127,7 @@ yukiplt_c_error yukiplt_c_inspect_imports_named(const yukiplt_c_named_image* vie
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!view || !out || !view->path) return Error::Make(ErrorCode::kNullPointer);
     if (out->token || view->struct_size != sizeof(*view) || view->image.instance_token != 0)
       return invalid();
@@ -143,7 +143,7 @@ yukiplt_c_error yukiplt_c_select_import(const yukiplt_c_image* view,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!view || !selected || !out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token || !valid(*selected)) return invalid();
     return save(find_import(image(*view), selector(*selected)), out);
@@ -156,7 +156,7 @@ yukiplt_c_error yukiplt_c_select_function_import(const yukiplt_c_image* view,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!view || !selected || !out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token || !valid(*selected)) return invalid();
     return save(find_function_import(image(*view), selector(*selected)), out);
@@ -169,7 +169,7 @@ yukiplt_c_error yukiplt_c_select_imports(const yukiplt_c_image* view,
   if (failed_index) *failed_index = SIZE_MAX;
   detail::OperationGuard guard;
   if (guard.error()) return converted(guard.error());
-  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+  return checked_boundary([&]() noexcept {
     return select_batch(view, requests, count, out, failed_index, &find_imports);
   });
 }
@@ -181,7 +181,7 @@ yukiplt_c_error yukiplt_c_select_imports_named(const yukiplt_c_named_image* view
   if (failed_index) *failed_index = SIZE_MAX;
   detail::OperationGuard guard;
   if (guard.error()) return converted(guard.error());
-  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+  return checked_boundary([&]() noexcept {
     return select_batch(view, requests, count, out, failed_index, &detail::find_imports_at_path);
   });
 }
@@ -193,7 +193,7 @@ yukiplt_c_error yukiplt_c_select_function_imports(const yukiplt_c_image* view,
   if (failed_index) *failed_index = SIZE_MAX;
   detail::OperationGuard guard;
   if (guard.error()) return converted(guard.error());
-  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+  return checked_boundary([&]() noexcept {
     return select_batch(view, requests, count, out, failed_index, &find_function_imports);
   });
 }
@@ -206,7 +206,7 @@ yukiplt_c_error yukiplt_c_select_function_imports_named(const yukiplt_c_named_im
   if (failed_index) *failed_index = SIZE_MAX;
   detail::OperationGuard guard;
   if (guard.error()) return converted(guard.error());
-  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+  return checked_boundary([&]() noexcept {
     return select_batch(view, requests, count, out, failed_index,
                         &detail::find_function_imports_at_path);
   });
@@ -243,8 +243,7 @@ struct Predicate {
   void* context;
   Error failure;
 };
-Result<bool> predicate(const FunctionCandidate& candidate,
-                       void* context) noexcept(detail::kCheckedResults) {
+Result<bool> predicate(const FunctionCandidate& candidate, void* context) noexcept {
   auto& host = *static_cast<Predicate*>(context);
   const auto exact = candidate.selector();
   const auto& i = candidate.selected;
@@ -293,59 +292,55 @@ yukiplt_c_error yukiplt_c_expand_candidates(const yukiplt_c_candidate_image* inp
   if (diagnostic && diagnostic->struct_size != sizeof(*diagnostic)) return converted(invalid());
   detail::CauseContext context;
   OperationDiagnostic detail_result;
-  auto result = result_boundary(
-      [&]() noexcept(detail::kCheckedResults) -> Error {
-        if (!options || !out || (!input && count)) return Error::Make(ErrorCode::kNullPointer);
-        if (out->token || options->struct_size != sizeof(*options) ||
-            !valid_pattern(options->include) || (!options->exclude && options->exclude_count))
-          return invalid();
-        detail::ScanBudget budget;
-        budget.cause = &context;
-        if (auto e = budget.take_objects<NamedImage>(count)) return e;
-        detail::CheckedSmallVec<NamedImage, 0> images;
-        if (auto e = detail::small_vec_error(images.try_reserve(count))) return e;
-        for (size_t i = 0; i < count; ++i) {
-          if (input[i].struct_size != sizeof(input[i]) || !input[i].path) return invalid();
-          const auto length = std::strlen(input[i].path);
-          size_t bytes;
-          if (!detail::safe_add(length, size_t{1}, bytes))
-            return Error::Make(ErrorCode::kIntegerOverflow);
-          if (auto e = budget.take_bytes(bytes)) return e;
-          auto owned = detail::own_image(image(input[i].image), {input[i].path, length});
-          if (!owned) return owned.error();
-          if (auto e = detail::small_vec_error(images.try_push_back(std::move(owned.value()))))
-            return e;
-        }
-        if (auto e = budget.take_objects<CandidatePattern>(options->exclude_count)) return e;
-        detail::CheckedSmallVec<CandidatePattern, 0> exclusions;
-        if (auto e = detail::small_vec_error(exclusions.try_reserve(options->exclude_count)))
-          return e;
-        for (size_t i = 0; i < options->exclude_count; ++i) {
-          if (!valid_pattern(options->exclude[i])) return invalid();
-          if (auto e =
-                  detail::small_vec_error(exclusions.try_push_back(pattern(options->exclude[i]))))
-            return e;
-        }
-        Predicate host{options->predicate, options->context, {}};
-        CandidateSelection selection{options->sources,
-                                     options->types,
-                                     pattern(options->include),
-                                     exclusions.data(),
-                                     exclusions.size(),
-                                     options->predicate ? &predicate : nullptr,
-                                     &host,
-                                     {options->text_bytes, options->candidates}};
-        auto expanded = detail::expand_candidates_budgeted(images.data(), images.size(), selection,
-                                                           budget, &detail_result);
-        if (!expanded) {
-          if (host.failure && host.failure.code == expanded.error().code &&
-              host.failure.sys_errno == expanded.error().sys_errno)
-            detail_result.cause = ErrorCause::kHostCallback;
-          return expanded.error();
-        }
-        return save_rows(std::move(expanded.value()), out);
-      },
-      &context);
+  auto result = checked_boundary([&]() noexcept -> Error {
+    if (!options || !out || (!input && count)) return Error::Make(ErrorCode::kNullPointer);
+    if (out->token || options->struct_size != sizeof(*options) ||
+        !valid_pattern(options->include) || (!options->exclude && options->exclude_count))
+      return invalid();
+    detail::ScanBudget budget;
+    budget.cause = &context;
+    if (auto e = budget.take_objects<NamedImage>(count)) return e;
+    detail::CheckedSmallVec<NamedImage, 0> images;
+    if (auto e = detail::small_vec_error(images.try_reserve(count))) return e;
+    for (size_t i = 0; i < count; ++i) {
+      if (input[i].struct_size != sizeof(input[i]) || !input[i].path) return invalid();
+      const auto length = std::strlen(input[i].path);
+      size_t bytes;
+      if (!detail::safe_add(length, size_t{1}, bytes))
+        return Error::Make(ErrorCode::kIntegerOverflow);
+      if (auto e = budget.take_bytes(bytes)) return e;
+      auto owned = detail::own_image(image(input[i].image), {input[i].path, length});
+      if (!owned) return owned.error();
+      if (auto e = detail::small_vec_error(images.try_push_back(std::move(owned.value()))))
+        return e;
+    }
+    if (auto e = budget.take_objects<CandidatePattern>(options->exclude_count)) return e;
+    detail::CheckedSmallVec<CandidatePattern, 0> exclusions;
+    if (auto e = detail::small_vec_error(exclusions.try_reserve(options->exclude_count))) return e;
+    for (size_t i = 0; i < options->exclude_count; ++i) {
+      if (!valid_pattern(options->exclude[i])) return invalid();
+      if (auto e = detail::small_vec_error(exclusions.try_push_back(pattern(options->exclude[i]))))
+        return e;
+    }
+    Predicate host{options->predicate, options->context, {}};
+    CandidateSelection selection{options->sources,
+                                 options->types,
+                                 pattern(options->include),
+                                 exclusions.data(),
+                                 exclusions.size(),
+                                 options->predicate ? &predicate : nullptr,
+                                 &host,
+                                 {options->text_bytes, options->candidates}};
+    auto expanded = detail::expand_candidates_budgeted(images.data(), images.size(), selection,
+                                                       budget, &detail_result);
+    if (!expanded) {
+      if (host.failure && host.failure.code == expanded.error().code &&
+          host.failure.sys_errno == expanded.error().sys_errno)
+        detail_result.cause = ErrorCause::kHostCallback;
+      return expanded.error();
+    }
+    return save_rows(std::move(expanded.value()), out);
+  });
   if (diagnostic) {
     const bool from_core = static_cast<uint32_t>(detail_result.error.code) == result.code &&
                            detail_result.error.sys_errno == result.sys_errno;

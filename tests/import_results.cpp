@@ -18,14 +18,9 @@
 #include "result_storage.hpp"
 #include "versioned_elf.hpp"
 
-#if !defined(__cpp_exceptions) && !(defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
-#error "The SDK fixture must catch exceptions from the owning result builders"
-#endif
-
 namespace {
 struct Allocations {
   size_t fail_checked = 0;
-  size_t fail_ordinary = 0;
   size_t checked = 0;
   size_t ordinary = 0;
 };
@@ -42,14 +37,9 @@ thread_local size_t live = 0;
 }  // namespace
 
 void* operator new(size_t size) {
-  if (++calls.ordinary != calls.fail_ordinary) {
-    if (void* p = allocate(size)) return p;
-  }
-#if defined(__cpp_exceptions)
-  throw std::bad_alloc();
-#else
+  ++calls.ordinary;
+  if (void* p = allocate(size)) return p;
   std::abort();
-#endif
 }
 void* operator new(size_t size, const std::nothrow_t&) noexcept {
   return ++calls.checked == calls.fail_checked ? nullptr : allocate(size);
@@ -91,7 +81,6 @@ FunctionImportSelector exact_function_selector(const FunctionImport& item) noexc
 namespace {
 using namespace yukiplt;
 using namespace yukiplt::detail;
-#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
 template <typename T>
 using ExpectedRows = CheckedSmallVec<T, 0>;
 static_assert(std::is_nothrow_invocable_v<CandidatePredicate, const FunctionCandidate&, void*>);
@@ -100,12 +89,6 @@ static_assert(sizeof(ResultText) == sizeof(std::string) &&
 void set_fixture_text(ResultText& target, std::string_view text) {
   assert(target.try_assign(text) == SmallVecStatus::kOk);
 }
-#else
-template <typename T>
-using ExpectedRows = std::vector<T>;
-static_assert(std::is_same_v<ResultText, std::string>);
-void set_fixture_text(ResultText& target, std::string_view text) { target.assign(text); }
-#endif
 static_assert(std::is_same_v<decltype(ImportSnapshot::imports), ExpectedRows<ImportInfo>>);
 static_assert(
     std::is_same_v<decltype(VersionedImportSnapshot::imports), ExpectedRows<VersionedImport>>);
@@ -235,45 +218,24 @@ auto exercise(Build build, const Expected& expected) {
   const auto total = calls;
   assert(total.checked);
   using Snapshot = std::decay_t<decltype(owned.value())>;
-  if constexpr (kCheckedResults) {
-    assert(total.ordinary == 0);
-    // One row buffer, plus a separate allocation for each long owned field.
-    size_t fields = expected.versioned() ? 0 : kRows;
-    if (expected.source == VersionSource::kNeeded && !std::is_same_v<Snapshot, ImportSnapshot>)
-      fields = 2 * 2;
-    assert(live >= before + 1 + fields);
-  } else {
-    // The private snapshot uses checked record storage even in the SDK.
-    if (!std::is_same_v<Snapshot, RawFunctionSnapshot> || !expected.versioned())
-      assert(total.ordinary);
-  }
+  assert(total.ordinary == 0);
+  // One row buffer, plus a separate allocation for each long owned field.
+  size_t fields = expected.versioned() ? 0 : kRows;
+  if (expected.source == VersionSource::kNeeded && !std::is_same_v<Snapshot, ImportSnapshot>)
+    fields = 2 * 2;
+  assert(live >= before + 1 + fields);
   const size_t baseline = live;
-  for (size_t i = 1; i <= total.checked + total.ordinary; ++i) {
-    if (i <= total.checked) {
-      calls = {i, 0};
-      auto failed = build();
-      assert(!failed && failed.error().code == ErrorCode::kOutOfMemory);
-      assert(calls.checked == i);
-      if constexpr (kCheckedResults) assert(calls.ordinary == 0);
-    }
-#if !defined(YUKIPLT_EMBEDDED) || !YUKIPLT_EMBEDDED
-    else {
-      calls = {0, i - total.checked};
-      // Only this SDK caller handles failures thrown by vector/string allocation.
-      try {
-        (void)build();
-        assert(false);
-      } catch (const std::bad_alloc&) {
-        assert(calls.ordinary == calls.fail_ordinary);
-      }
-    }
-#endif
+  for (size_t i = 1; i <= total.checked; ++i) {
+    calls = {i};
+    auto failed = build();
+    assert(!failed && failed.error().code == ErrorCode::kOutOfMemory);
+    assert(calls.checked == i && !calls.ordinary);
     assert(live == baseline);
     calls = {};
     {
       auto retry = build();
       assert(retry);
-      assert(calls.checked == total.checked && calls.ordinary == total.ordinary);
+      assert(calls.checked == total.checked && !calls.ordinary);
       check(retry.value(), expected);
     }
     assert(live == baseline);
@@ -289,8 +251,8 @@ struct Results {
   FunctionImportSnapshot functions;
 };
 
-// Both result layouts charge the original SDK record sizes. The two version
-// names are charged once while reading the table and once for each result.
+// Charge the original SDK record sizes. Count each version name once when
+// reading the table and once for its result.
 void check_budget(const InspectedImage& image, const Expected& expected) {
   struct LegacyName {
     uint16_t index;
@@ -317,7 +279,7 @@ void check_budget(const InspectedImage& image, const Expected& expected) {
     calls = {};
     auto result = scan_function_imports(image, {kSourceJmprel}, &budget);
     assert(budget.relocations == 0);
-    if constexpr (kCheckedResults) assert(calls.ordinary == 0);
+    assert(calls.ordinary == 0);
     if (missing) {
       assert(!result && result.error().code == ErrorCode::kOutOfBounds);
       assert(cause.value == ErrorCause::kScanBudget && live == baseline);
@@ -368,15 +330,13 @@ void check_batch_errors() {
     assert(!fail_at && result && result.value().size() == 3);
     assert(result.value()[0] && result.value()[1]);
     assert(!result.value()[2] && result.value()[2].error().code == request_error.code);
-    if constexpr (kCheckedResults) assert(!calls.ordinary && calls.checked == 3);
+    assert(!calls.ordinary && calls.checked == 3);
   };
   run(0);
-  if constexpr (kCheckedResults) {
-    for (size_t i = 1; i <= 3; ++i) {
-      run(i);
-      assert(live == baseline && !calls.ordinary);
-      run(0);
-    }
+  for (size_t i = 1; i <= 3; ++i) {
+    run(i);
+    assert(live == baseline && !calls.ordinary);
+    run(0);
   }
   assert(live == baseline);
   calls = {};
@@ -448,7 +408,7 @@ void check_temporaries() {
       } else {
         assert(!result && result.error().code == expected);
         assert(diagnostic.stage == OperationStage::kPrepare);
-        if (!kCheckedResults && selection.predicate)
+        if (selection.predicate && expected == ErrorCode::kInvalidArgument)
           assert(diagnostic.cause == ErrorCause::kHostCallback);
         if (expected == ErrorCode::kOutOfBounds) {
           assert(diagnostic.cause == ErrorCause::kScanBudget);
@@ -457,7 +417,7 @@ void check_temporaries() {
       }
     }
     prepared = {};
-    if constexpr (kCheckedResults) assert(calls.ordinary == 0);
+    assert(calls.ordinary == 0);
     assert(live == baseline);
     return calls;
   };
@@ -465,33 +425,27 @@ void check_temporaries() {
   const auto total = run({}, ErrorCode::kSuccess, exact);
   assert(total.checked >= 6);
   for (size_t i = 1; i <= total.checked; ++i) {
-    auto failed = run({i, 0}, ErrorCode::kOutOfMemory);
+    auto failed = run({i}, ErrorCode::kOutOfMemory);
     assert(failed.checked == i);
     run({}, ErrorCode::kSuccess);
   }
-#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
-  bool visited = false;
-  selection.context = &visited;
+  struct Reply {
+    Error error;
+    size_t visits = 0;
+  };
   selection.predicate = [](const FunctionCandidate&, void* context) noexcept -> Result<bool> {
-    *static_cast<bool*>(context) = true;
-    return Error::Make(ErrorCode::kOutOfMemory);
+    auto& reply = *static_cast<Reply*>(context);
+    ++reply.visits;
+    return reply.error;
   };
-  run({}, ErrorCode::kOutOfMemory);
-  assert(visited);
-#else
-  assert(total.ordinary);
-  for (size_t i = 1; i <= total.ordinary; ++i) {
-    auto failed = run({0, i}, ErrorCode::kOutOfMemory);
-    assert(failed.ordinary == i);
-    run({}, ErrorCode::kSuccess);
+  // A success code in the error alternative is an invalid callback result.
+  for (auto error : {ErrorCode::kOutOfMemory, ErrorCode::kUnsupportedFormat, ErrorCode::kSuccess}) {
+    Reply reply{Error::Make(error)};
+    selection.context = &reply;
+    run({}, reply.error.ok() ? ErrorCode::kInvalidArgument : error);
+    assert(reply.visits == 1);
   }
-  selection.predicate = [](const FunctionCandidate&, void*) -> Result<bool> {
-    throw std::bad_alloc();
-  };
-  run({}, ErrorCode::kOutOfMemory);
-  selection.predicate = [](const FunctionCandidate&, void*) -> Result<bool> { throw 7; };
-  run({}, ErrorCode::kUnsupportedFormat);
-#endif
+  selection.context = nullptr;
   selection.predicate = nullptr;
   run({}, ErrorCode::kSuccess, exact);
   calls = {};

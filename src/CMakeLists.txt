@@ -4,18 +4,15 @@
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
-yukiplt_configure_parsers()
 add_library(yukiplt ${YUKIPLT_LIBRARY_TYPE} ${YUKIPLT_SOURCES})
 add_library(YukiPLT::yukiplt ALIAS yukiplt)
 target_compile_features(yukiplt PUBLIC cxx_std_17)
-if(YUKIPLT_EMBEDDED)
-    target_compile_definitions(yukiplt PUBLIC YUKIPLT_EMBEDDED=1)
-    install(FILES "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_shared.hpp"
-        "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_array.hpp"
-        "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_map.hpp"
-        "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/owned_text.hpp"
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/yukiplt/detail COMPONENT production)
-endif()
+yukiplt_configure_target(yukiplt)
+install(FILES "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_shared.hpp"
+    "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_array.hpp"
+    "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_map.hpp"
+    "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/owned_text.hpp"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/yukiplt/detail COMPONENT production)
 set_target_properties(yukiplt PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON

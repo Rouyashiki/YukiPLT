@@ -9,6 +9,14 @@
 
 #include "yukiplt.hpp"
 
+static_assert(YUKIPLT_CPP_STORAGE_ABI_VERSION == 2);
+static_assert(std::is_same_v<yukiplt::HookSession, yukiplt::v2::HookSession>);
+static_assert(std::is_same_v<yukiplt::FunctionHookSession, yukiplt::v2::FunctionHookSession>);
+static_assert(
+    std::is_same_v<decltype(&yukiplt::build_hook_plan), decltype(&yukiplt::v2::build_hook_plan)>);
+static_assert(std::is_same_v<decltype(&yukiplt::prepare_function_session),
+                             decltype(&yukiplt::v2::prepare_function_session)>);
+
 static_assert(std::is_standard_layout_v<yukiplt::OperationDiagnostic>);
 static_assert(offsetof(yukiplt::OperationDiagnostic, version) == 0);
 static_assert(offsetof(yukiplt::OperationDiagnostic, stage) == 4);

@@ -11,18 +11,18 @@
 #include "imports.hpp"
 #include "result_storage.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Embedded result storage must be compiled with -fno-exceptions"
 #endif
 
 namespace yukiplt::detail {
-static Result<ImportInfo> own_import(const ImportView& entry) noexcept(kCheckedResults) {
+static Result<ImportInfo> own_import(const ImportView& entry) noexcept {
   ImportInfo result{{}, entry.symbol_index, entry.relocation_index, entry.slot_address};
   if (Error e = assign_text(result.symbol, entry.symbol)) return e;
   return result;
 }
 
-Result<VersionedImport> own_import(const VersionedImportView& entry) noexcept(kCheckedResults) {
+Result<VersionedImport> own_import(const VersionedImportView& entry) noexcept {
   auto named = own_import(entry.import);
   if (!named) return named.error();
   const auto& v = entry.version;
@@ -32,7 +32,7 @@ Result<VersionedImport> own_import(const VersionedImportView& entry) noexcept(kC
   if (Error e = assign_text(result.version.dependency, v.dependency)) return e;
   return result;
 }
-Result<FunctionImport> own_import(const FunctionImportView& entry) noexcept(kCheckedResults) {
+Result<FunctionImport> own_import(const FunctionImportView& entry) noexcept {
   auto base = own_import(entry.base);
   if (!base) return base.error();
   return FunctionImport{std::move(base.value()), entry.source, entry.relocation_type,
@@ -40,7 +40,7 @@ Result<FunctionImport> own_import(const FunctionImportView& entry) noexcept(kChe
 }
 
 template <typename T, typename View>
-static Error copy_row(ResultRows<T>& rows, const View& view) noexcept(kCheckedResults) {
+static Error copy_row(ResultRows<T>& rows, const View& view) noexcept {
   auto row = own_import(view);
   if (!row) return row.error();
   return append_row(rows, std::move(row.value()));
@@ -187,104 +187,99 @@ static Result<detail::ResultRows<FunctionCandidate>> expand_impl(
   detail::FunctionScanSources sources;
   sources.include(validation);
   const uint32_t types = selection.types;
-  return detail::contain_sdk_errors(
-      [&]() -> Result<detail::ResultRows<FunctionCandidate>> {
-        auto include = copy_pattern(selection.include, budget);
-        if (!include) return include.error();
-        detail::CheckedSmallVec<OwnedPattern, 0> exclusions;
-        if (Error e = budget.take_objects<MatchCharge[2]>(selection.exclude_count)) return e;
-        if (Error e = detail::small_vec_error(exclusions.try_reserve(selection.exclude_count)))
-          return e;
-        for (size_t i = 0; i < selection.exclude_count; ++i) {
-          auto pattern = copy_pattern(selection.exclude[i], budget);
-          if (!pattern) return pattern.error();
-          if (Error e =
-                  detail::small_vec_error(exclusions.try_push_back(std::move(pattern.value()))))
-            return e;
-        }
-        struct Snapshot {
-          ImageView image;
-          detail::CheckedString path;
-          detail::RawFunctionSnapshot imports;
-        };
-        detail::CheckedSmallVec<Snapshot, 0> snapshots;
-        if (Error e = budget.take_objects<SnapshotCharge>(count)) return e;
-        if (Error e = detail::small_vec_error(snapshots.try_reserve(count))) return e;
-        for (size_t i = 0; i < count; ++i) {
-          if (images[i].image.instance_token == 0 && images[i].path.find('\0') != std::string::npos)
-            return Error::Make(ErrorCode::kImageInvalidated);
-          for (size_t j = 0; j < i; ++j)
-            if (same_image(images[i].image, images[j].image))
-              return Error::Make(ErrorCode::kInvalidArgument);
-          if (Error e = budget.take_bytes(images[i].path.size() + 1)) return e;
-          auto snapshot = detail::inspect_function_relocs(images[i].image, sources, &budget,
-                                                          images[i].path.c_str());
-          if (!snapshot) return snapshot.error();
-          detail::CheckedString path;
-          if (Error e = detail::small_vec_error(path.try_assign(images[i].path))) return e;
-          if (Error e = detail::small_vec_error(snapshots.try_push_back(
-                  {images[i].image, std::move(path), std::move(snapshot.value())})))
-            return e;
-        }
-        // Every snapshot call has returned: neither the linker nor the op lock is
-        // held below. No user callback runs during snapshot acquisition.
-        detail::ResultRows<FunctionCandidate> result;
-        size_t text_remaining = limits.text_bytes;
-        for (auto& snapshot : snapshots) {
-          for (auto& record : snapshot.imports.records) {
-            const auto exact = exact_function_selector(record.entry);
-            if ((exact.types & types) == 0) continue;
-            const auto& symbol = record.entry.base.import.symbol;
-            if (snapshot.path.size() > text_remaining)
-              return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds),
-                                        ErrorCause::kScanBudget, budget.cause);
-            text_remaining -= snapshot.path.size();
-            if (symbol.size() > text_remaining)
-              return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds),
-                                        ErrorCause::kScanBudget, budget.cause);
-            text_remaining -= symbol.size();
-            if (!include.value().matches(snapshot.path.view(), symbol)) continue;
-            bool excluded = false;
-            for (const auto& pattern : exclusions)
-              if (pattern.matches(snapshot.path.view(), symbol)) {
-                excluded = true;
-                break;
-              }
-            if (excluded) continue;
-            if (!detail::function_reloc_acceptable(record))
-              return Error::Make(ErrorCode::kUnsupportedRelocation);
-            if (Error e = budget.take_objects<FunctionCandidate>(1)) return e;
-            if (Error e = budget.take_bytes(snapshot.path.size() + 1)) return e;
-            FunctionCandidate candidate{snapshot.image, {}, std::move(record.entry)};
-            if (Error e = detail::assign_text(candidate.path, snapshot.path.view())) return e;
-            if (predicate) {
-              auto keep = detail::contain_sdk_errors<true>(
-                  [&]() { return predicate(candidate, context); }, budget.cause);
-              if (!keep)
-                return keep.error().ok()
-                           ? detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
-                                                ErrorCause::kHostCallback, budget.cause)
-                           : keep.error();
-              if (!keep.value()) continue;
-            }
-            if (result.size() == limits.candidates)
-              return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds),
-                                        ErrorCause::kScanBudget, budget.cause);
-            if (Error e = detail::append_row(result, std::move(candidate))) return e;
+  return detail::checked_call([&]() noexcept -> Result<detail::ResultRows<FunctionCandidate>> {
+    auto include = copy_pattern(selection.include, budget);
+    if (!include) return include.error();
+    detail::CheckedSmallVec<OwnedPattern, 0> exclusions;
+    if (Error e = budget.take_objects<MatchCharge[2]>(selection.exclude_count)) return e;
+    if (Error e = detail::small_vec_error(exclusions.try_reserve(selection.exclude_count)))
+      return e;
+    for (size_t i = 0; i < selection.exclude_count; ++i) {
+      auto pattern = copy_pattern(selection.exclude[i], budget);
+      if (!pattern) return pattern.error();
+      if (Error e = detail::small_vec_error(exclusions.try_push_back(std::move(pattern.value()))))
+        return e;
+    }
+    struct Snapshot {
+      ImageView image;
+      detail::CheckedString path;
+      detail::RawFunctionSnapshot imports;
+    };
+    detail::CheckedSmallVec<Snapshot, 0> snapshots;
+    if (Error e = budget.take_objects<SnapshotCharge>(count)) return e;
+    if (Error e = detail::small_vec_error(snapshots.try_reserve(count))) return e;
+    for (size_t i = 0; i < count; ++i) {
+      if (images[i].image.instance_token == 0 && images[i].path.find('\0') != std::string::npos)
+        return Error::Make(ErrorCode::kImageInvalidated);
+      for (size_t j = 0; j < i; ++j)
+        if (same_image(images[i].image, images[j].image))
+          return Error::Make(ErrorCode::kInvalidArgument);
+      if (Error e = budget.take_bytes(images[i].path.size() + 1)) return e;
+      auto snapshot = detail::inspect_function_relocs(images[i].image, sources, &budget,
+                                                      images[i].path.c_str());
+      if (!snapshot) return snapshot.error();
+      detail::CheckedString path;
+      if (Error e = detail::small_vec_error(path.try_assign(images[i].path))) return e;
+      if (Error e = detail::small_vec_error(snapshots.try_push_back(
+              {images[i].image, std::move(path), std::move(snapshot.value())})))
+        return e;
+    }
+    // Every snapshot call has returned: neither the linker nor the op lock is
+    // held below. No user callback runs during snapshot acquisition.
+    detail::ResultRows<FunctionCandidate> result;
+    size_t text_remaining = limits.text_bytes;
+    for (auto& snapshot : snapshots) {
+      for (auto& record : snapshot.imports.records) {
+        const auto exact = exact_function_selector(record.entry);
+        if ((exact.types & types) == 0) continue;
+        const auto& symbol = record.entry.base.import.symbol;
+        if (snapshot.path.size() > text_remaining)
+          return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds), ErrorCause::kScanBudget,
+                                    budget.cause);
+        text_remaining -= snapshot.path.size();
+        if (symbol.size() > text_remaining)
+          return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds), ErrorCause::kScanBudget,
+                                    budget.cause);
+        text_remaining -= symbol.size();
+        if (!include.value().matches(snapshot.path.view(), symbol)) continue;
+        bool excluded = false;
+        for (const auto& pattern : exclusions)
+          if (pattern.matches(snapshot.path.view(), symbol)) {
+            excluded = true;
+            break;
           }
+        if (excluded) continue;
+        if (!detail::function_reloc_acceptable(record))
+          return Error::Make(ErrorCode::kUnsupportedRelocation);
+        if (Error e = budget.take_objects<FunctionCandidate>(1)) return e;
+        if (Error e = budget.take_bytes(snapshot.path.size() + 1)) return e;
+        FunctionCandidate candidate{snapshot.image, {}, std::move(record.entry)};
+        if (Error e = detail::assign_text(candidate.path, snapshot.path.view())) return e;
+        if (predicate) {
+          auto keep = predicate(candidate, context);
+          if (!keep)
+            return keep.error().ok() ? detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
+                                                          ErrorCause::kHostCallback, budget.cause)
+                                     : keep.error();
+          if (!keep.value()) continue;
         }
-        detail::CheckedSmallVec<uintptr_t, 0> addresses;
-        if (Error e = budget.take_objects<uintptr_t>(result.size())) return e;
-        if (Error e = detail::small_vec_error(addresses.try_resize(result.size()))) return e;
-        for (size_t i = 0; i < result.size(); ++i)
-          addresses[i] = result[i].selected.base.import.slot_address;
-        std::sort(addresses.begin(), addresses.end());
-        if (std::adjacent_find(addresses.begin(), addresses.end()) != addresses.end())
-          return detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
-                                    ErrorCause::kDuplicateTarget, budget.cause);
-        return result;
-      },
-      budget.cause);
+        if (result.size() == limits.candidates)
+          return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds), ErrorCause::kScanBudget,
+                                    budget.cause);
+        if (Error e = detail::append_row(result, std::move(candidate))) return e;
+      }
+    }
+    detail::CheckedSmallVec<uintptr_t, 0> addresses;
+    if (Error e = budget.take_objects<uintptr_t>(result.size())) return e;
+    if (Error e = detail::small_vec_error(addresses.try_resize(result.size()))) return e;
+    for (size_t i = 0; i < result.size(); ++i)
+      addresses[i] = result[i].selected.base.import.slot_address;
+    std::sort(addresses.begin(), addresses.end());
+    if (std::adjacent_find(addresses.begin(), addresses.end()) != addresses.end())
+      return detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
+                                ErrorCause::kDuplicateTarget, budget.cause);
+    return result;
+  });
 }
 
 Result<detail::ResultRows<FunctionCandidate>> detail::expand_candidates_budgeted(
@@ -304,7 +299,7 @@ Result<detail::ResultRows<FunctionCandidate>> detail::expand_candidates_budgeted
   }
   return result;
 }
-Result<detail::ResultRows<FunctionCandidate>> expand_function_candidates(
+Result<detail::ResultRows<FunctionCandidate>> v2::expand_function_candidates(
     const NamedImage* images, size_t count, const CandidateSelection& selection) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
@@ -312,7 +307,7 @@ Result<detail::ResultRows<FunctionCandidate>> expand_function_candidates(
   detail::ScanBudget budget;
   return expand_impl(images, count, selection, budget);
 }
-Result<detail::ResultRows<FunctionCandidate>> expand_function_candidates_diagnosed(
+Result<detail::ResultRows<FunctionCandidate>> v2::expand_function_candidates_diagnosed(
     const NamedImage* images, size_t count, const CandidateSelection& selection,
     OperationDiagnostic* diagnostic) {
   yukiplt::detail::OperationGuard admission;

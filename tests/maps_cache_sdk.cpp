@@ -9,6 +9,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string_view>
@@ -17,34 +18,44 @@
 #include "maps_cache.hpp"
 #include "registry_access.hpp"
 
-#if !defined(__cpp_exceptions)
-#error "Exercise the public SDK with exceptions enabled"
+#if defined(TEST_HOST_EXCEPTIONS) != defined(__cpp_exceptions)
+#error "Library and host must be able to select exception flags independently"
 #endif
 
 namespace {
 constexpr std::string_view original = "1000-5000 r--p 0 00:00 0\n";
 constexpr std::string_view replacement = "1000-5000 rw-p 0 00:00 0\n";
 int reader = -1;
-int fail_after = -1;
+std::size_t attempts = 0;
+std::size_t fail_at = 0;
 bool reject_sdk_allocation = false;
 bool reject_update = false;
 bool capturing = false;
 int read_error = 0;
+
+std::size_t live = 0;
+[[gnu::noinline]] void* allocate(std::size_t size) noexcept {
+  void* p = std::malloc(size ? size : 1);
+  if (p) ++live;
+  return p;
+}
 }  // namespace
 
-// Only the SDK control block exercises throwing allocation. The parser and
-// index receive a null pointer directly, even in this mixed-mode executable.
 void* operator new(std::size_t size) {
-  if (!reject_sdk_allocation) {
-    if (void* result = std::malloc(size ? size : 1)) return result;
-  }
-  throw std::bad_alloc();
+  assert(!reject_sdk_allocation && "unexpected ordinary SDK allocation");
+  void* result = allocate(size);
+  assert(result);
+  return result;
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p) noexcept {
+  if (p) --live;
+  std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
-  if (fail_after >= 0 && fail_after-- == 0) return nullptr;
-  return std::malloc(size ? size : 1);
+  ++attempts;
+  if (attempts == fail_at) return nullptr;
+  return allocate(size);
 }
 
 // A static C runtime may also open files during startup. Substitute only the
@@ -108,12 +119,9 @@ void check_sdk(bool capture) {
   static_assert(alignof(MapsCache) == alignof(std::shared_ptr<detail::MapsCacheState>));
   static_assert(std::is_nothrow_move_constructible_v<MapsCache>);
   static_assert(!std::is_copy_constructible_v<MapsCache>);
-#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
   static_assert(
       std::is_same_v<detail::MapsCacheOwner, detail::CheckedShared<detail::MapsCacheState>>);
-#else
-  static_assert(std::is_same_v<detail::MapsCacheOwner, std::shared_ptr<detail::MapsCacheState>>);
-#endif
+  const auto baseline = live;
   MapsCache cache;
   auto refresh = [&] {
     if (!capture) return cache.import_text(replacement.data(), replacement.size());
@@ -124,20 +132,31 @@ void check_sdk(bool capture) {
     assert(reader >= 0 && fcntl(reader, F_GETFD) == -1 && errno == EBADF);
     return result;
   };
+  // Each retry fails the next checked allocation. The first success must
+  // exhaust the path without consuming that failure or skipping an error.
+  auto sweep = [&](std::size_t minimum, auto verify_failure) {
+    const auto before = live;
+    for (std::size_t step = 1;; ++step) {
+      attempts = 0;
+      fail_at = step;
+      const Error error = refresh();
+      fail_at = 0;
+      if (error.ok()) {
+        assert(attempts >= minimum && attempts == step - 1);
+        break;
+      }
+      assert(error.code == ErrorCode::kOutOfMemory && error.sys_errno == 0);
+      assert(attempts == step && live == before);
+      verify_failure();
+    }
+  };
+
   reject_sdk_allocation = true;
-#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
-  // Fail the private control block, then allow it but fail the first mapping.
-  fail_after = 0;
-  assert(refresh().code == ErrorCode::kOutOfMemory && !MapsCacheAccess::get(cache));
-  assert(fail_after == -1);
-  fail_after = 1;
-#else
-  assert(refresh().code == ErrorCode::kOutOfMemory && !MapsCacheAccess::get(cache));
-  reject_sdk_allocation = false;
-  fail_after = 0;
-#endif
-  assert(refresh().code == ErrorCode::kOutOfMemory && !MapsCacheAccess::get(cache));
-  assert(fail_after == -1);
+  // Initial publication needs a mapping and a control block.
+  sweep(2, [&] { assert(!MapsCacheAccess::get(cache)); });
+  assert(MapsCacheAccess::get(cache));
+  cache = MapsCache{};
+  assert(live == baseline);
   assert(cache.import_text(original.data(), original.size()).ok());
   auto state = MapsCacheAccess::get(cache);
   assert(state && state->mappings.size() == 1);
@@ -146,33 +165,39 @@ void check_sdk(bool capture) {
     assert(state->remember_page(page, *saved).ok());
   auto first = state->pages.begin();
   assert(cache.invalidate().ok());
-  reject_sdk_allocation = true;
-  // One mapping allocation and four index nodes. Refresh must reuse the
-  // published control block even when the SDK allocator rejects every call.
-  for (int step = 0; step != 5; ++step) {
-    fail_after = step;
-    const Error e = refresh();
-    assert(e.code == ErrorCode::kOutOfMemory && e.sys_errno == 0 && fail_after == -1);
-    assert(MapsCacheAccess::get(cache).get() == state.get() && state->invalid);
-    assert(state->mappings.data() == saved && !saved->writable);
-    assert(state->pages.size() == 4 && state->pages.begin() == first);
-  }
+  const auto published = live;
+  assert(published > baseline);
   reject_update = true;
   assert(refresh().code == ErrorCode::kPermissionDenied);
   reject_update = false;
+  assert(live == published);
   assert(state->invalid && state->mappings.data() == saved && state->pages.begin() == first);
   if (capture) {
     read_error = EIO;
     const Error error = refresh();
     assert(error.code == ErrorCode::kVmaUnavailable && error.sys_errno == EIO && !read_error);
+    assert(live == published);
     assert(state->invalid && state->mappings.data() == saved && state->pages.begin() == first);
-    read_error = EINTR;
   }
-  assert(refresh().ok() && !read_error);
+  // Refresh reuses the control block and stages a mapping and four index nodes.
+  sweep(1 + state->pages.size(), [&] {
+    assert(MapsCacheAccess::get(cache).get() == state.get() && state->invalid);
+    assert(state->mappings.data() == saved && !saved->writable);
+    assert(state->pages.size() == 4 && state->pages.begin() == first);
+  });
+  auto check_published = [&] {
+    assert(MapsCacheAccess::get(cache).get() == state.get() && !state->invalid);
+    assert(state->mappings.size() == 1 && state->mappings[0].writable);
+    assert(state->pages.size() == 4 && state->pages.begin()->second.vma.writable);
+    assert(live == published);
+  };
+  check_published();
+  if (capture) {
+    read_error = EINTR;
+    assert(refresh().ok() && !read_error);
+    check_published();
+  }
   reject_sdk_allocation = false;
-  assert(MapsCacheAccess::get(cache).get() == state.get() && !state->invalid);
-  assert(state->mappings.size() == 1 && state->mappings[0].writable);
-  assert(state->pages.size() == 4 && state->pages.begin()->second.vma.writable);
   assert(!cache.has_bindings());
   MapsCache moved(std::move(cache));
   assert(!MapsCacheAccess::get(cache) && MapsCacheAccess::get(moved).get() == state.get());
@@ -182,6 +207,9 @@ void check_sdk(bool capture) {
 }  // namespace
 
 int main() {
+  const auto baseline = live;
   check_sdk(false);
+  assert(live == baseline);
   check_sdk(true);
+  assert(live == baseline);
 }

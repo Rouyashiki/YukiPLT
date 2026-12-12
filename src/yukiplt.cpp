@@ -28,7 +28,7 @@
 #endif
 #include "yukiplt.h"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Embedded API implementation must be compiled with -fno-exceptions"
 #endif
 
@@ -104,9 +104,8 @@ Result<bool> run_on_system_image(const ImageIdentity& want, Fn&& fn,
     const char* want_path;
     Fn* fn;
     bool matched;
-    detail::CauseContext* cause;
     Error error;
-  } ctx{&want, want_path, &fn, false, cause, {}};
+  } ctx{&want, want_path, &fn, false, {}};
 
   detail::iterate_system_phdr(
       [](struct dl_phdr_info* info, size_t /*size*/, void* p) -> int {
@@ -126,17 +125,15 @@ Result<bool> run_on_system_image(const ImageIdentity& want, Fn&& fn,
         live.phdr_count = info->dlpi_phnum;
         live.instance_token = 0;
         c->matched = true;
-        c->error = detail::contain_sdk_errors(
-            [&]() noexcept(detail::kCheckedResults) -> Error {
-              detail::CheckedLock lock(detail::op_mutex());
-              if (Error e = lock.error()) return e;
-              if constexpr (std::is_invocable_v<Fn, const ImageView&, const char*>)
-                (*c->fn)(live, info->dlpi_name == nullptr ? "" : info->dlpi_name);
-              else
-                (*c->fn)(live);
-              return Error::Ok();
-            },
-            c->cause);
+        c->error = detail::checked_call([&]() noexcept -> Error {
+          detail::CheckedLock lock(detail::op_mutex());
+          if (Error e = lock.error()) return e;
+          if constexpr (std::is_invocable_v<Fn, const ImageView&, const char*>)
+            (*c->fn)(live, info->dlpi_name == nullptr ? "" : info->dlpi_name);
+          else
+            (*c->fn)(live);
+          return Error::Ok();
+        });
         return 1;
       },
       &ctx);
@@ -830,40 +827,36 @@ HookResult hook_batch_impl(const ImageView& image, const HookRequest* reqs, size
   if (outputs) return {outputs, detail_api::make(detail_api::invalid())};
 
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
-    return detail::contain_sdk_errors(
-        [&]() noexcept(detail::kCheckedResults) -> HookResult {
-          auto insp = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
-                                      live.instance_token == 0);
-          if (!insp) return {insp.error(), detail_api::make(detail_api::invalid())};
-          if (is_own_image(insp.value())) {
-            detail::note_cause(ErrorCause::kOwnImage, cause);
-            return fail(ErrorCode::kInvalidArgument);
-          }
-          return install(live, insp.value(), reqs, count, reports, count, diagnostic, system_path,
-                         cause, require_nonnull, cache);
-        },
-        cause);
+    return detail::checked_call([&]() noexcept -> HookResult {
+      auto insp = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                  live.instance_token == 0);
+      if (!insp) return {insp.error(), detail_api::make(detail_api::invalid())};
+      if (is_own_image(insp.value())) {
+        detail::note_cause(ErrorCause::kOwnImage, cause);
+        return fail(ErrorCode::kInvalidArgument);
+      }
+      return install(live, insp.value(), reqs, count, reports, count, diagnostic, system_path,
+                     cause, require_nonnull, cache);
+    });
   };
-  return detail::contain_sdk_errors(
-      [&]() noexcept(detail::kCheckedResults) -> HookResult {
-        if (image.instance_token == 0) {
-          // Keep inspection and installation inside the linker callback, taking op
-          // after linker so unloading cannot invalidate the image during access.
-          HookResult result = fail(ErrorCode::kImageInvalidated);
-          auto matched = run_on_system_image(
-              identity_of(image),
-              [&](const ImageView& live, const char* path) { result = apply(live, path); },
-              expected_path, cause);
-          if (!matched) return HookResult{matched.error(), {}};
-          return result;
-        }
+  return detail::checked_call([&]() noexcept -> HookResult {
+    if (image.instance_token == 0) {
+      // Keep inspection and installation inside the linker callback, taking op
+      // after linker so unloading cannot invalidate the image during access.
+      HookResult result = fail(ErrorCode::kImageInvalidated);
+      auto matched = run_on_system_image(
+          identity_of(image),
+          [&](const ImageView& live, const char* path) { result = apply(live, path); },
+          expected_path, cause);
+      if (!matched) return HookResult{matched.error(), {}};
+      return result;
+    }
 
-        // Custom image: the caller guarantees it stays mapped (contract).
-        detail::CheckedLock lock(detail::op_mutex());
-        if (Error e = lock.error()) return HookResult{e, {}};
-        return apply(image);
-      },
-      cause);
+    // Custom image: the caller guarantees it stays mapped (contract).
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return HookResult{e, {}};
+    return apply(image);
+  });
 }
 }  // namespace
 
@@ -904,35 +897,31 @@ HookResult hook_imports_impl(const ImageView& image, const char* expected_path,
   Error outputs = validate_outputs(reqs, count, cause);
   if (outputs) return fail(outputs);
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
-    return detail::contain_sdk_errors(
-        [&]() noexcept(detail::kCheckedResults) -> HookResult {
-          auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
-                                           live.instance_token == 0);
-          if (!inspected) return fail(inspected.error());
-          if (is_own_image(inspected.value()))
-            return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
-                                           ErrorCause::kOwnImage, cause));
-          return install(live, inspected.value(), reqs, count, reports, count, diagnostic,
-                         system_path, cause, cache);
-        },
-        cause);
+    return detail::checked_call([&]() noexcept -> HookResult {
+      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                       live.instance_token == 0);
+      if (!inspected) return fail(inspected.error());
+      if (is_own_image(inspected.value()))
+        return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
+                                       ErrorCause::kOwnImage, cause));
+      return install(live, inspected.value(), reqs, count, reports, count, diagnostic, system_path,
+                     cause, cache);
+    });
   };
-  return detail::contain_sdk_errors(
-      [&]() noexcept(detail::kCheckedResults) -> HookResult {
-        if (image.instance_token == 0) {
-          auto result = fail(Error::Make(ErrorCode::kImageInvalidated));
-          auto matched = run_on_system_image(
-              identity_of(image),
-              [&](const ImageView& live, const char* path) { result = apply(live, path); },
-              expected_path, cause);
-          if (!matched) return HookResult{matched.error(), {}};
-          return result;
-        }
-        detail::CheckedLock lock(detail::op_mutex());
-        if (Error e = lock.error()) return HookResult{e, {}};
-        return apply(image);
-      },
-      cause);
+  return detail::checked_call([&]() noexcept -> HookResult {
+    if (image.instance_token == 0) {
+      auto result = fail(Error::Make(ErrorCode::kImageInvalidated));
+      auto matched = run_on_system_image(
+          identity_of(image),
+          [&](const ImageView& live, const char* path) { result = apply(live, path); },
+          expected_path, cause);
+      if (!matched) return HookResult{matched.error(), {}};
+      return result;
+    }
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return HookResult{e, {}};
+    return apply(image);
+  });
 }
 }  // namespace
 
@@ -987,46 +976,42 @@ HookResult hook_functions_impl(const ImageView& image, const char* expected_path
   Error outputs = validate_outputs(reqs, count, cause);
   if (outputs) return fail(outputs);
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
-    return detail::contain_sdk_errors(
-        [&]() noexcept(detail::kCheckedResults) -> HookResult {
-          auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
-                                           live.instance_token == 0);
-          if (!inspected) return fail(inspected.error());
-          if (is_own_image(inspected.value()))
-            return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
-                                           ErrorCause::kOwnImage, cause));
-          if constexpr (std::is_same_v<Request, FunctionHookRequestEx>) {
-            return install_planned(
-                live, reports, count,
-                [&](detail::CheckedSmallVec<PlannedSlot, 4>& planned) {
-                  return plan_function_requests(inspected.value(), reqs, count, planned, cause);
-                },
-                diagnostic, system_path, cause, cache);
-          } else {
-            return install(live, inspected.value(), reqs, count, reports, count, diagnostic,
-                           system_path, cause, cache);
-          }
-        },
-        cause);
+    return detail::checked_call([&]() noexcept -> HookResult {
+      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                       live.instance_token == 0);
+      if (!inspected) return fail(inspected.error());
+      if (is_own_image(inspected.value()))
+        return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
+                                       ErrorCause::kOwnImage, cause));
+      if constexpr (std::is_same_v<Request, FunctionHookRequestEx>) {
+        return install_planned(
+            live, reports, count,
+            [&](detail::CheckedSmallVec<PlannedSlot, 4>& planned) {
+              return plan_function_requests(inspected.value(), reqs, count, planned, cause);
+            },
+            diagnostic, system_path, cause, cache);
+      } else {
+        return install(live, inspected.value(), reqs, count, reports, count, diagnostic,
+                       system_path, cause, cache);
+      }
+    });
   };
-  return detail::contain_sdk_errors(
-      [&]() noexcept(detail::kCheckedResults) -> HookResult {
-        if (image.instance_token == 0) {
-          // Not found, or found at the same address under another name: the image
-          // the caller enumerated is no longer the one loaded there.
-          auto result = fail(Error::Make(ErrorCode::kImageInvalidated));
-          auto matched = run_on_system_image(
-              identity_of(image),
-              [&](const ImageView& live, const char* path) { result = apply(live, path); },
-              expected_path, cause);
-          if (!matched) return HookResult{matched.error(), {}};
-          return result;
-        }
-        detail::CheckedLock lock(detail::op_mutex());
-        if (Error e = lock.error()) return HookResult{e, {}};
-        return apply(image);
-      },
-      cause);
+  return detail::checked_call([&]() noexcept -> HookResult {
+    if (image.instance_token == 0) {
+      // Not found, or found at the same address under another name: the image
+      // the caller enumerated is no longer the one loaded there.
+      auto result = fail(Error::Make(ErrorCode::kImageInvalidated));
+      auto matched = run_on_system_image(
+          identity_of(image),
+          [&](const ImageView& live, const char* path) { result = apply(live, path); },
+          expected_path, cause);
+      if (!matched) return HookResult{matched.error(), {}};
+      return result;
+    }
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return HookResult{e, {}};
+    return apply(image);
+  });
 }
 
 }  // namespace
@@ -1159,12 +1144,10 @@ Error do_restore(uint64_t id, HookHandle& handle, bool image_live, SlotReport* r
   for (size_t i = 0; i < page_count; ++i) extra_pages[i] = pages[i].page;
 
   Txn txn(detail::active_ops(), ps, cache_state.get(), true);
-  const Error prep = detail::contain_sdk_errors(
-      [&]() noexcept(detail::kCheckedResults) -> Error {
-        return txn.prepare(slot_count > 0 ? slot_addrs : nullptr, slot_count,
-                           page_count > 0 ? extra_pages : nullptr, page_count, cause);
-      },
-      cause);
+  const Error prep = detail::checked_call([&]() noexcept -> Error {
+    return txn.prepare(slot_count > 0 ? slot_addrs : nullptr, slot_count,
+                       page_count > 0 ? extra_pages : nullptr, page_count, cause);
+  });
   if (prep) {
     // A failed/incomplete maps read does not prove unload. Preserve recovery
     // state; custom-image invalidation requires forget_image().
@@ -1363,62 +1346,59 @@ Error unhook_impl(HookHandle& handle, SlotReport* reports, size_t cap,
     return detail::with_cause(Error::Make(ErrorCode::kInvalidArgument), ErrorCause::kHandleInvalid,
                               cause);
   uint64_t id = detail_api::id(handle);
-  return detail::contain_sdk_errors(
-      [&]() noexcept(detail::kCheckedResults) -> Error {
-        // Learn the image token first (brief op-lock) so we can pick the lock order.
-        ImageIdentity image;
-        detail::OwnedText system_path;
-        {
-          detail::CheckedLock lock(detail::op_mutex());
-          if (Error e = lock.error()) return e;
-          Error peek = Registry::instance().snapshot(id, image, nullptr, 0, report_count);
-          if (peek)
-            return peek.code == ErrorCode::kInvalidArgument
-                       ? detail::with_cause(peek, ErrorCause::kHandleInvalid, cause)
-                       : peek;
-          // Path copying can fail before do_restore() gets a chance to mirror the
-          // recovery record. Keep its known residue/errno in this call's diagnostic
-          // without changing the Registry's historical failure. finish_diagnostic
-          // supplies this attempt's final error (for example OutOfMemory).
-          if (diagnostic) {
-            Error recorded = Registry::instance().recovery_snapshot(id, *diagnostic, nullptr, 0);
-            if (recorded) return recorded;
-            diagnostic->stage = OperationStage::kPrepare;
-          }
-          if (image.instance_token == 0 && !image.invalidated) {
-            Error path = Registry::instance().snapshot_path(id, system_path);
-            if (path) return path;
-          }
-        }
+  return detail::checked_call([&]() noexcept -> Error {
+    // Learn the image token first (brief op-lock) so we can pick the lock order.
+    ImageIdentity image;
+    detail::OwnedText system_path;
+    {
+      detail::CheckedLock lock(detail::op_mutex());
+      if (Error e = lock.error()) return e;
+      Error peek = Registry::instance().snapshot(id, image, nullptr, 0, report_count);
+      if (peek)
+        return peek.code == ErrorCode::kInvalidArgument
+                   ? detail::with_cause(peek, ErrorCause::kHandleInvalid, cause)
+                   : peek;
+      // Path copying can fail before do_restore() gets a chance to mirror the
+      // recovery record. Keep its known residue/errno in this call's diagnostic
+      // without changing the Registry's historical failure. finish_diagnostic
+      // supplies this attempt's final error (for example OutOfMemory).
+      if (diagnostic) {
+        Error recorded = Registry::instance().recovery_snapshot(id, *diagnostic, nullptr, 0);
+        if (recorded) return recorded;
+        diagnostic->stage = OperationStage::kPrepare;
+      }
+      if (image.instance_token == 0 && !image.invalidated) {
+        Error path = Registry::instance().snapshot_path(id, system_path);
+        if (path) return path;
+      }
+    }
 
-        if (image.instance_token == 0 && !image.invalidated) {
-          // System image: restore inside the linker callback (linker -> op order).
-          Error result = Error::Make(ErrorCode::kImageInvalidated);
-          auto matched = run_on_system_image(
-              image,
-              [&](const ImageView&) {
-                result = do_restore(id, handle, /*image_live=*/true, reports, cap, diagnostic,
-                                    cause, cache);
-              },
-              system_path.c_str(), cause);
-          if (!matched) return matched.error();
-          if (!matched.value()) {
-            // The image is gone: consume the handle without touching memory.
-            detail::CheckedLock lock(detail::op_mutex());
-            if (Error e = lock.error()) return e;
-            return do_restore(id, handle, /*image_live=*/false, reports, cap, diagnostic, cause,
-                              cache);
-          }
-          return result;
-        }
-
-        // Custom image (or already-forgotten): the caller guarantees mapping.
+    if (image.instance_token == 0 && !image.invalidated) {
+      // System image: restore inside the linker callback (linker -> op order).
+      Error result = Error::Make(ErrorCode::kImageInvalidated);
+      auto matched = run_on_system_image(
+          image,
+          [&](const ImageView&) {
+            result =
+                do_restore(id, handle, /*image_live=*/true, reports, cap, diagnostic, cause, cache);
+          },
+          system_path.c_str(), cause);
+      if (!matched) return matched.error();
+      if (!matched.value()) {
+        // The image is gone: consume the handle without touching memory.
         detail::CheckedLock lock(detail::op_mutex());
         if (Error e = lock.error()) return e;
-        return do_restore(id, handle, /*image_live=*/true, reports, cap, diagnostic, cause,
-                          image.invalidated ? nullptr : cache);
-      },
-      cause);
+        return do_restore(id, handle, /*image_live=*/false, reports, cap, diagnostic, cause, cache);
+      }
+      return result;
+    }
+
+    // Custom image (or already-forgotten): the caller guarantees mapping.
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return e;
+    return do_restore(id, handle, /*image_live=*/true, reports, cap, diagnostic, cause,
+                      image.invalidated ? nullptr : cache);
+  });
 }
 
 /// Complete an immediate OperationDiagnostic from the operation's recorded
@@ -1541,54 +1521,49 @@ Result<Snapshot> inspect_metadata(const ImageView& image, Collect collect_metada
   if (Error e = detail::process_entry()) return e;
   if (image.phdr_table == nullptr) return Error::Make(ErrorCode::kNullPointer);
   if (image.phdr_count == 0) return Error::Make(ErrorCode::kInvalidArgument);
-  // Contain every exception inside the callable as well: it runs inside a C
-  // loader callback for system images. Publish only a complete owning result.
+  // Publish only a complete owning result from the loader callback.
   auto collect = [&](const ImageView& live) -> Result<Snapshot> {
-    return detail::contain_sdk_errors(
-        [&]() noexcept(detail::kCheckedResults) -> Result<Snapshot> {
-          auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
-                                           live.instance_token == 0);
-          if (!inspected) return inspected.error();
-          if constexpr (std::is_invocable_v<Collect, const InspectedImage&, detail::CauseContext*>)
-            return collect_metadata(inspected.value(), cause);
-          else
-            return collect_metadata(inspected.value());
-        },
-        cause);
+    return detail::checked_call([&]() noexcept -> Result<Snapshot> {
+      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                       live.instance_token == 0);
+      if (!inspected) return inspected.error();
+      if constexpr (std::is_invocable_v<Collect, const InspectedImage&, detail::CauseContext*>)
+        return collect_metadata(inspected.value(), cause);
+      else
+        return collect_metadata(inspected.value());
+    });
   };
-  return detail::contain_sdk_errors(
-      [&]() noexcept(detail::kCheckedResults) -> Result<Snapshot> {
-        if (image.instance_token == 0) {
-          Result<Snapshot> result = Error::Make(ErrorCode::kImageInvalidated);
-          auto matched = run_on_system_image(
-              identity_of(image), [&](const ImageView& live) { result = collect(live); },
-              expected_path, cause);
-          if (!matched) return matched.error();
-          return result;
-        }
-        detail::CheckedLock lock(detail::op_mutex());
-        if (Error e = lock.error()) return e;
-        return collect(image);
-      },
-      cause);
+  return detail::checked_call([&]() noexcept -> Result<Snapshot> {
+    if (image.instance_token == 0) {
+      Result<Snapshot> result = Error::Make(ErrorCode::kImageInvalidated);
+      auto matched = run_on_system_image(
+          identity_of(image), [&](const ImageView& live) { result = collect(live); }, expected_path,
+          cause);
+      if (!matched) return matched.error();
+      return result;
+    }
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return e;
+    return collect(image);
+  });
 }
 }  // namespace
 
-Result<ImportSnapshot> inspect_imports(const ImageView& image) {
+Result<ImportSnapshot> v2::inspect_imports(const ImageView& image) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
   return inspect_metadata<ImportSnapshot>(image, detail::snapshot_imports);
 }
 
-Result<VersionedImportSnapshot> inspect_versioned_imports(const ImageView& image) {
+Result<VersionedImportSnapshot> v2::inspect_versioned_imports(const ImageView& image) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
   return inspect_metadata<VersionedImportSnapshot>(image, detail::snapshot_versioned_imports);
 }
 
-Result<VersionedImport> find_import(const ImageView& image, const ImportSelector& selector) {
+Result<VersionedImport> v2::find_import(const ImageView& image, const ImportSelector& selector) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -1604,7 +1579,8 @@ Result<VersionedImport> find_import(const ImageView& image, const ImportSelector
       });
 }
 
-Result<FunctionImportSnapshot> inspect_function_imports(const ImageView& image, uint32_t sources) {
+Result<FunctionImportSnapshot> v2::inspect_function_imports(const ImageView& image,
+                                                            uint32_t sources) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -1621,8 +1597,8 @@ Result<FunctionImportSnapshot> inspect_function_imports(const ImageView& image, 
       });
 }
 
-Result<FunctionImport> find_function_import(const ImageView& image,
-                                            const FunctionImportSelector& selector) {
+Result<FunctionImport> v2::find_function_import(const ImageView& image,
+                                                const FunctionImportSelector& selector) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -1656,7 +1632,7 @@ Error validate_named_image(const NamedImage& image,
 }
 }  // namespace
 
-Result<ImportSnapshot> inspect_imports_named(const NamedImage& image) {
+Result<ImportSnapshot> v2::inspect_imports_named(const NamedImage& image) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -1665,7 +1641,7 @@ Result<ImportSnapshot> inspect_imports_named(const NamedImage& image) {
                                           image.path.c_str());
 }
 
-Result<VersionedImportSnapshot> inspect_versioned_imports_named(const NamedImage& image) {
+Result<VersionedImportSnapshot> v2::inspect_versioned_imports_named(const NamedImage& image) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -1674,7 +1650,8 @@ Result<VersionedImportSnapshot> inspect_versioned_imports_named(const NamedImage
                                                    image.path.c_str());
 }
 
-Result<VersionedImport> find_import_named(const NamedImage& image, const ImportSelector& selector) {
+Result<VersionedImport> v2::find_import_named(const NamedImage& image,
+                                              const ImportSelector& selector) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -1692,8 +1669,8 @@ Result<VersionedImport> find_import_named(const NamedImage& image, const ImportS
       image.path.c_str());
 }
 
-Result<FunctionImportSnapshot> inspect_function_imports_named(const NamedImage& image,
-                                                              uint32_t sources) {
+Result<FunctionImportSnapshot> v2::inspect_function_imports_named(const NamedImage& image,
+                                                                  uint32_t sources) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -1711,8 +1688,8 @@ Result<FunctionImportSnapshot> inspect_function_imports_named(const NamedImage& 
       image.path.c_str());
 }
 
-Result<FunctionImport> find_function_import_named(const NamedImage& image,
-                                                  const FunctionImportSelector& selector) {
+Result<FunctionImport> v2::find_function_import_named(const NamedImage& image,
+                                                      const FunctionImportSelector& selector) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -2071,18 +2048,18 @@ Result<FunctionImportSnapshot> detail::find_function_imports_at_path(
   return find_batch<FunctionImportSnapshot>(image, path, selectors, count, failed_index);
 }
 
-Result<VersionedImportSnapshot> find_imports(const ImageView& image,
-                                             const ImportSelector* selectors, size_t count,
-                                             size_t* failed_index) {
+Result<VersionedImportSnapshot> v2::find_imports(const ImageView& image,
+                                                 const ImportSelector* selectors, size_t count,
+                                                 size_t* failed_index) {
   if (failed_index) *failed_index = SIZE_MAX;
   detail::OperationGuard guard;
   if (guard.error()) return guard.error();
   return find_batch<VersionedImportSnapshot>(image, nullptr, selectors, count, failed_index);
 }
 
-Result<VersionedImportSnapshot> find_imports_named(const NamedImage& image,
-                                                   const ImportSelector* selectors, size_t count,
-                                                   size_t* failed_index) {
+Result<VersionedImportSnapshot> v2::find_imports_named(const NamedImage& image,
+                                                       const ImportSelector* selectors,
+                                                       size_t count, size_t* failed_index) {
   if (failed_index) *failed_index = SIZE_MAX;
   detail::OperationGuard guard;
   if (guard.error()) return guard.error();
@@ -2091,18 +2068,18 @@ Result<VersionedImportSnapshot> find_imports_named(const NamedImage& image,
                                              failed_index);
 }
 
-Result<FunctionImportSnapshot> find_function_imports(const ImageView& image,
-                                                     const FunctionImportSelector* selectors,
-                                                     size_t count, size_t* failed_index) {
+Result<FunctionImportSnapshot> v2::find_function_imports(const ImageView& image,
+                                                         const FunctionImportSelector* selectors,
+                                                         size_t count, size_t* failed_index) {
   if (failed_index) *failed_index = SIZE_MAX;
   detail::OperationGuard guard;
   if (guard.error()) return guard.error();
   return find_batch<FunctionImportSnapshot>(image, nullptr, selectors, count, failed_index);
 }
 
-Result<FunctionImportSnapshot> find_function_imports_named(const NamedImage& image,
-                                                           const FunctionImportSelector* selectors,
-                                                           size_t count, size_t* failed_index) {
+Result<FunctionImportSnapshot> v2::find_function_imports_named(
+    const NamedImage& image, const FunctionImportSelector* selectors, size_t count,
+    size_t* failed_index) {
   if (failed_index) *failed_index = SIZE_MAX;
   detail::OperationGuard guard;
   if (guard.error()) return guard.error();
@@ -2147,7 +2124,7 @@ Result<detail::RawFunctionSnapshot> detail::inspect_function_relocs(const ImageV
 
 Result<detail::ResultText> detail::system_image_path(const ImageView& image) {
   if (image.instance_token != 0) return ResultText();
-  return contain_sdk_errors([&]() noexcept(kCheckedResults) -> Result<ResultText> {
+  return checked_call([&]() noexcept -> Result<ResultText> {
     Result<ResultText> path = Error::Make(ErrorCode::kImageInvalidated);
 #if defined(__linux__) || defined(__ANDROID__)
     struct Ctx {
@@ -2160,7 +2137,7 @@ Result<detail::ResultText> detail::system_image_path(const ImageView& image) {
           if (static_cast<uintptr_t>(info->dlpi_addr) != c->want->load_bias ||
               info->dlpi_phdr != c->want->phdr_table || info->dlpi_phnum != c->want->phdr_count)
             return 0;
-          *c->out = contain_sdk_errors([&]() noexcept(kCheckedResults) -> Result<ResultText> {
+          *c->out = checked_call([&]() noexcept -> Result<ResultText> {
             ResultText text;
             if (Error e = assign_text(text, info->dlpi_name == nullptr ? "" : info->dlpi_name))
               return e;
@@ -2184,7 +2161,7 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
   auto cache_state = cache ? detail::MapsCacheAccess::get(*cache) : nullptr;
   if (cache && (!cache_state || cache_state->invalid))
     return Error::Make(ErrorCode::kInvalidArgument);
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+  return detail::checked_call([&]() noexcept -> Error {
     struct Work {
       size_t index;
       SlotRecord slot;
@@ -2315,7 +2292,7 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
     detail::iterate_system_phdr(
         [](dl_phdr_info* info, size_t, void* opaque) -> int {
           auto& ctx = *static_cast<Context*>(opaque);
-          ctx.error = detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+          ctx.error = detail::checked_call([&]() noexcept -> Error {
             return (*ctx.verify)(
                 {static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr, info->dlpi_phnum, 0},
                 info->dlpi_name == nullptr ? "" : info->dlpi_name);
@@ -2336,7 +2313,7 @@ Error abandon(HookHandle& handle) {
 
   if (Error e = detail::process_entry()) return e;
   if (!handle.valid()) return Error::Make(ErrorCode::kInvalidArgument);
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+  return detail::checked_call([&]() noexcept -> Error {
     detail::CheckedLock lock(detail::op_mutex());
     if (Error e = lock.error()) return e;
     Error e = Registry::instance().release(detail_api::id(handle));
@@ -2401,7 +2378,7 @@ static Error query_impl(const HookHandle& handle, SlotReport* out, size_t cap, s
   if (cache && (!state || state->invalid)) return Error::Make(ErrorCode::kInvalidArgument);
   if (!handle.valid()) return Error::Make(ErrorCode::kInvalidArgument);
   const uint64_t id = detail_api::id(handle);
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+  return detail::checked_call([&]() noexcept -> Error {
     detail::CheckedLock lock(detail::op_mutex());
     if (Error e = lock.error()) return e;
     auto& registry = Registry::instance();
@@ -2469,7 +2446,7 @@ Error forget_image(const ImageView& custom_image) {
 
   if (Error e = detail::process_entry()) return e;
   if (custom_image.instance_token == 0) return Error::Make(ErrorCode::kInvalidArgument);
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+  return detail::checked_call([&]() noexcept -> Error {
     detail::CheckedLock lock(detail::op_mutex());
     if (Error e = lock.error()) return e;
     Registry::instance().forget_custom_image(identity_of(custom_image));
@@ -2491,7 +2468,7 @@ Error query_recovery_admitted(const AdmittedOperation& admission, const HookHand
   if (diagnostic == nullptr || (pages == nullptr && capacity != 0))
     return Error::Make(ErrorCode::kNullPointer);
   if (!handle.valid()) return Error::Make(ErrorCode::kInvalidArgument);
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+  return detail::checked_call([&]() noexcept -> Error {
     detail::CheckedLock lock(detail::op_mutex());
     if (Error e = lock.error()) return e;
     return Registry::instance().recovery_snapshot(detail_api::id(handle), *diagnostic, pages,

@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <functional>
-#include <vector>
 
 #include "common.hpp"
 #include "elf.hpp"
@@ -122,8 +121,8 @@ struct FunctionScanView {
   CheckedSmallVec<FunctionRelocView, 0> records;
   size_t skipped_relocations = 0;
 };
-Result<VersionedImport> own_import(const VersionedImportView&) noexcept(kCheckedResults);
-Result<FunctionImport> own_import(const FunctionImportView&) noexcept(kCheckedResults);
+Result<VersionedImport> own_import(const VersionedImportView&) noexcept;
+Result<FunctionImport> own_import(const FunctionImportView&) noexcept;
 inline VersionedImportView borrow_import(const VersionedImport& entry) noexcept {
   const auto& i = entry.import;
   const auto& v = entry.version;

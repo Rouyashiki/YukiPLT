@@ -12,7 +12,6 @@
 #include <new>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "c_api.hpp"
 #include "common.hpp"
@@ -20,16 +19,11 @@
 #include "result_storage.hpp"
 #include "yukiplt.h"
 
-#if !(defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED) && !defined(__cpp_exceptions)
-#error "The standalone SDK fixture tests the C exception boundary"
-#endif
-
 namespace {
 struct Allocations {
   size_t fail_at = 0;
   size_t checked = 0;
   size_t ordinary = 0;
-  bool reject_ordinary = false;
 };
 thread_local Allocations calls;
 thread_local size_t live = 0;
@@ -45,14 +39,8 @@ thread_local size_t live = 0;
 // Count throwing new separately from the fallible owner and table allocations.
 void* operator new(size_t size) {
   ++calls.ordinary;
-  if (!calls.reject_ordinary) {
-    if (void* p = allocate(size)) return p;
-  }
-#if defined(__cpp_exceptions)
-  throw std::bad_alloc();
-#else
+  if (void* p = allocate(size)) return p;
   std::abort();
-#endif
 }
 void* operator new(size_t size, const std::nothrow_t&) noexcept {
   if (++calls.checked == calls.fail_at) return nullptr;
@@ -160,40 +148,43 @@ FunctionImportSelector exact_function_selector(const FunctionImport& item) noexc
           kSourceJmprel,
           kTypeJumpSlot};
 }
-Result<NamedImage> find_image_containing(const void* address) {
+Result<NamedImage> v2::find_image_containing(const void* address) {
   assert(address == &kHeader);
   return std::move(prepared_image);
 }
-Result<detail::ResultRows<NamedImage>> find_images(const ImageSelector& selector) {
+Result<detail::ResultRows<NamedImage>> v2::find_images(const ImageSelector& selector) {
   assert(selector.match == ImageMatch::kLoadBias && selector.load_bias == kView.load_bias);
   return std::move(prepared_images);
 }
-Result<ImportSnapshot> inspect_imports_named(const NamedImage& image) {
+Result<ImportSnapshot> v2::inspect_imports_named(const NamedImage& image) {
   assert(image.image.instance_token == 0);
   check_input_path(image);
   return ImportSnapshot{};
 }
 // The adapter's shared dispatch references the other snapshot overloads too.
-Result<ImportSnapshot> inspect_imports(const ImageView&) { std::abort(); }
-Result<VersionedImportSnapshot> inspect_versioned_imports(const ImageView&) { std::abort(); }
-Result<VersionedImportSnapshot> inspect_versioned_imports_named(const NamedImage&) { std::abort(); }
-Result<FunctionImportSnapshot> inspect_function_imports(const ImageView&, uint32_t) {
+Result<ImportSnapshot> v2::inspect_imports(const ImageView&) { std::abort(); }
+Result<VersionedImportSnapshot> v2::inspect_versioned_imports(const ImageView&) { std::abort(); }
+Result<VersionedImportSnapshot> v2::inspect_versioned_imports_named(const NamedImage&) {
   std::abort();
 }
-Result<FunctionImportSnapshot> inspect_function_imports_named(const NamedImage&, uint32_t) {
+Result<FunctionImportSnapshot> v2::inspect_function_imports(const ImageView&, uint32_t) {
   std::abort();
 }
-Result<VersionedImport> find_import(const ImageView& view, const ImportSelector& selector) {
+Result<FunctionImportSnapshot> v2::inspect_function_imports_named(const NamedImage&, uint32_t) {
+  std::abort();
+}
+Result<VersionedImport> v2::find_import(const ImageView& view, const ImportSelector& selector) {
   assert(view.instance_token == kView.instance_token && selector.symbol == kSymbol);
   return std::move(prepared_import);
 }
-Result<FunctionImport> find_function_import(const ImageView& view,
-                                            const FunctionImportSelector& selector) {
+Result<FunctionImport> v2::find_function_import(const ImageView& view,
+                                                const FunctionImportSelector& selector) {
   assert(view.instance_token == kView.instance_token && selector.base.symbol == kSymbol);
   return std::move(prepared_function);
 }
-Result<VersionedImportSnapshot> find_imports(const ImageView& view, const ImportSelector* selectors,
-                                             size_t count, size_t* failed_index) {
+Result<VersionedImportSnapshot> v2::find_imports(const ImageView& view,
+                                                 const ImportSelector* selectors, size_t count,
+                                                 size_t* failed_index) {
   assert(view.instance_token == kView.instance_token && count == 2 &&
          selectors[1].symbol == kSymbol);
   assert(failed_index && *failed_index == SIZE_MAX);
@@ -330,21 +321,7 @@ void check_path_input(Create create, yukiplt_c_error (*destroy)(Handle*) noexcep
     return exercise([] {}, create, [](const Handle&) {}, destroy);
   };
   const auto empty = measure("");
-  if constexpr (detail::kCheckedResults) {
-    assert(measure(kPath) == empty + 1);
-  } else {
-    // A throwing std::string copy must be caught by the C adapter.
-    expected_path = kPath;
-    Handle handle{};
-    calls = {};
-    calls.reject_ordinary = true;
-    const auto oom = create(&handle);
-    assert(oom.code == YUKIPLT_C_OUT_OF_MEMORY && !oom.sys_errno);
-    assert(!handle.token && calls.ordinary == 1 && live == baseline);
-    calls = {};
-    assert(!create(&handle).code && handle.token && calls.ordinary == 1);
-    assert(!destroy(&handle).code && !handle.token);
-  }
+  assert(measure(kPath) == empty + 1);
   assert(live == baseline);
 }
 }  // namespace
@@ -434,7 +411,7 @@ void check_predicate(yukiplt_c_candidate_selection options) {
       assert(!yukiplt_c_candidates_destroy(&handle).code && !handle.token);
     }
     assert(live == baseline);
-    if constexpr (detail::kCheckedResults) assert(!calls.ordinary);
+    assert(!calls.ordinary);
   };
   for (auto error : {YUKIPLT_C_OUT_OF_MEMORY, YUKIPLT_C_INVALID_ARGUMENT}) {
     run(error);

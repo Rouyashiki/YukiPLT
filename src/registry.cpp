@@ -11,7 +11,7 @@
 #include "random_word.hpp"
 #include "registry_access.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Registry storage must be compiled with -fno-exceptions"
 #endif
 

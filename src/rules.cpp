@@ -16,7 +16,7 @@
 #include "yukiplt.hpp"
 #include "yukiplt/detail/checked_map.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Embedded rule storage must be compiled with -fno-exceptions"
 #endif
 
@@ -99,11 +99,7 @@ RuleSet::Rule* RuleSet::rule_by_id(uint64_t id) noexcept {
 
 size_t RuleSet::find_binding(uint64_t rule_id, const ImageView& image) const noexcept {
   auto it = binding_index_.find(key_of(rule_id, image));
-#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
   return it ? it->second : ~size_t{0};
-#else
-  return it == binding_index_.end() ? ~size_t{0} : it->second;
-#endif
 }
 
 size_t RuleSet::retained_for(uint64_t rule_id, const ImageView* image,
@@ -138,7 +134,7 @@ Result<uint64_t> RuleSet::add_rule(const ImageSelector& filter,
   if (capacity > 0 && (out_originals == nullptr ||
                        reinterpret_cast<uintptr_t>(out_originals) % alignof(void*) != 0))
     return Error::Make(ErrorCode::kInvalidArgument);
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Result<uint64_t> {
+  return detail::checked_call([&]() noexcept -> Result<uint64_t> {
     Rule rule;
     rule.id = next_rule_id_;
     rule.filter = filter;
@@ -192,7 +188,7 @@ RuleState install_state(const HookResult& result) noexcept {
 
 // All allocation precedes publication of the corresponding owners.
 template <typename T>
-Error reserve_for_one_more(detail::ResultRows<T>& rows) noexcept(detail::kCheckedResults) {
+Error reserve_for_one_more(detail::ResultRows<T>& rows) noexcept {
   if (rows.size() < rows.capacity()) return Error::Ok();
   if (rows.size() == rows.max_size()) return Error::Make(ErrorCode::kOutOfBounds);
   const size_t cap = rows.empty()                        ? 8
@@ -205,30 +201,17 @@ template <typename T>
 void publish_row(detail::ResultRows<T>& rows,
                  typename detail::ResultRows<T>::value_type&& row) noexcept {
   static_assert(std::is_nothrow_move_constructible_v<T>);
-  if constexpr (detail::kCheckedResults)
-    rows.push_reserved(std::move(row));
-  else
-    rows.push_back(std::move(row));
+  rows.push_reserved(std::move(row));
 }
 
 template <typename Map, typename Key>
-Error set_index(Map& index, const Key& key, size_t value) noexcept(detail::kCheckedResults) {
-  if constexpr (detail::kCheckedResults)
-    return detail::small_vec_error(index.try_insert_or_assign(key, value));
-  else {
-    index.insert_or_assign(key, value);
-    return Error::Ok();
-  }
+Error set_index(Map& index, const Key& key, size_t value) noexcept {
+  return detail::small_vec_error(index.try_insert_or_assign(key, value));
 }
 
 template <typename Map>
-Error reserve_index(Map& index, size_t count) noexcept(detail::kCheckedResults) {
-  if constexpr (detail::kCheckedResults)
-    return detail::small_vec_error(index.try_reserve(count));
-  else {
-    index.reserve(count);
-    return Error::Ok();
-  }
+Error reserve_index(Map& index, size_t count) noexcept {
+  return detail::small_vec_error(index.try_reserve(count));
 }
 
 void read_recovery(const HookHandle& handle, RecoveryDiagnostic& diagnostic) {
@@ -326,27 +309,26 @@ void RuleSet::apply_rule_to_image(Rule& rule, const ImageView& image, const char
       event->recovery = {};
     }
   };
-  const auto prepared =
-      detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
-        if (new_binding) {
-          pending.rule_id = rule.id;
-          pending.image = image;
-          if (path) {
-            if (Error e = detail::assign_text(pending.path, path)) return e;
-          }
-          pending.original_index = slot_index;
-          // Grow geometrically: reserving exactly size()+1 would reallocate (and move
-          // every binding and handle) on each new binding, making refresh quadratic.
-          if (Error e = reserve_for_one_more(bindings_)) return e;
-          if (Error e = reserve_for_one_more(handles_)) return e;
-          return set_index(binding_index_, key_of(rule.id, image), bindings_.size());
-        } else if (path != nullptr) {
-          // Prepare before install: updating a successful retry must not allocate
-          // after the core has acquired ownership or published an original value.
-          return detail::assign_text(retry_path, path);
-        }
-        return Error::Ok();
-      });
+  const auto prepared = detail::checked_call([&]() noexcept -> Error {
+    if (new_binding) {
+      pending.rule_id = rule.id;
+      pending.image = image;
+      if (path) {
+        if (Error e = detail::assign_text(pending.path, path)) return e;
+      }
+      pending.original_index = slot_index;
+      // Grow geometrically: reserving exactly size()+1 would reallocate (and move
+      // every binding and handle) on each new binding, making refresh quadratic.
+      if (Error e = reserve_for_one_more(bindings_)) return e;
+      if (Error e = reserve_for_one_more(handles_)) return e;
+      return set_index(binding_index_, key_of(rule.id, image), bindings_.size());
+    } else if (path != nullptr) {
+      // Prepare before install: updating a successful retry must not allocate
+      // after the core has acquired ownership or published an original value.
+      return detail::assign_text(retry_path, path);
+    }
+    return Error::Ok();
+  });
   if (prepared) {
     record_prepare_failure(prepared);
     return;
@@ -619,13 +601,8 @@ RuleSummary RuleSet::abandon() {
 }
 
 RuleSetStatistics RuleSet::statistics() const noexcept {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {};
-
-  RuleSetStatistics result{rules_.size(), 0, bindings_.size(), retained_for()};
-  for (const auto& rule : rules_)
-    if (!rule.removed) ++result.active_rules;
-  return result;
+  Error ignored = Error::Ok();
+  return statistics(ignored);
 }
 
 Result<size_t> RuleSet::prune_history() {
@@ -641,7 +618,7 @@ Result<size_t> RuleSet::prune_history() {
   for (size_t i = 0; i < bindings_.size(); ++i)
     if (removable(i)) ++removed;
   if (removed == 0) return size_t{0};
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Result<size_t> {
+  return detail::checked_call([&]() noexcept -> Result<size_t> {
     const size_t retained = bindings_.size() - removed;
     detail::CheckedSmallVec<size_t, 0> remap;
     if (Error e = detail::small_vec_error(remap.try_resize(bindings_.size()))) return e;
@@ -680,6 +657,7 @@ Result<size_t> RuleSet::prune_history() {
 Result<RuleStatistics> RuleSet::statistics(uint64_t rule_id) const noexcept {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
+  if (Error e = detail::process_entry()) return e;
 
   const Rule* found = rule_by_id(rule_id);
   if (!found) return Error::Make(ErrorCode::kInvalidArgument);
@@ -710,85 +688,82 @@ RuleSummary report_failure(RuleOperationReport& report, Error error, size_t reta
 }  // namespace
 
 RuleSummary RuleSet::refresh_impl(RuleOperationReport& report, MapsCache* cache, bool diagnostics) {
-  if (detail::process_entry()) return {0, 0, 1, 0};
+  if (Error err = detail::process_entry()) return report_failure(report, err, 0);
 
   reset_report(report);
   detail::CheckedSmallVec<detail::InstalledBindingVerification, 0> verification;
   detail::CheckedSmallVec<size_t, 0> verification_events;
-  const Error prepared =
-      detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
-        // Finish enumeration and all diagnostic string allocation before the first
-        // installation. An enumeration error belongs to its rule, not to an unload.
-        RefreshImages enumeration_cache;
-        Error storage_error;
-        const auto enumerate = [&](const ImageSelector& filter) {
-          auto images = detail::active_image_enumerator()(filter);
-          if (!images || images.value().size() < 2) return images;
-          detail::CheckedMap<BindingKey, size_t, BindingKeyHash> seen;
-          auto& list = images.value();
-          size_t kept = 0;
-          for (size_t i = 0; i < list.size(); ++i) {
-            const auto key = key_of(0, list[i].image);
-            if (seen.find(key)) continue;
-            storage_error = detail::small_vec_error(seen.try_insert_or_assign(key, kept));
-            if (storage_error) return images;
-            if (kept != i) list[kept] = std::move(list[i]);
-            ++kept;
-          }
-          while (list.size() > kept) list.pop_back();
-          return images;
-        };
-        for (auto& rule : rules_) {
-          if (rule.removed) continue;
-          rebind_selector(rule);
-          auto cached = enumeration_cache.get(rule.filter, enumerate);
-          if (storage_error) return storage_error;
-          if (!cached) return cached.error();
-          const auto& images = *cached.value();
-          if (!images) {
-            RuleOperationEvent event;
-            event.rule_id = rule.id;
-            event.stage = RuleOperationStage::kEnumerate;
-            event.error = images.error();
-            if (Error e = detail::append_row(report.events, std::move(event))) return e;
-          } else {
-            for (const auto& named : images.value()) {
-              RuleOperationEvent event;
-              event.rule_id = rule.id;
-              event.image = named.image;
-              if (Error e = detail::assign_text(event.path, named.path)) return e;
-              event.stage = RuleOperationStage::kInstall;
-              if (Error e = detail::append_row(report.events, std::move(event))) return e;
-            }
-          }
+  const Error prepared = detail::checked_call([&]() noexcept -> Error {
+    // Finish enumeration and all diagnostic string allocation before the first
+    // installation. An enumeration error belongs to its rule, not to an unload.
+    RefreshImages enumeration_cache;
+    Error storage_error;
+    const auto enumerate = [&](const ImageSelector& filter) {
+      auto images = detail::active_image_enumerator()(filter);
+      if (!images || images.value().size() < 2) return images;
+      detail::CheckedMap<BindingKey, size_t, BindingKeyHash> seen;
+      auto& list = images.value();
+      size_t kept = 0;
+      for (size_t i = 0; i < list.size(); ++i) {
+        const auto key = key_of(0, list[i].image);
+        if (seen.find(key)) continue;
+        storage_error = detail::small_vec_error(seen.try_insert_or_assign(key, kept));
+        if (storage_error) return images;
+        if (kept != i) list[kept] = std::move(list[i]);
+        ++kept;
+      }
+      while (list.size() > kept) list.pop_back();
+      return images;
+    };
+    for (auto& rule : rules_) {
+      if (rule.removed) continue;
+      rebind_selector(rule);
+      auto cached = enumeration_cache.get(rule.filter, enumerate);
+      if (storage_error) return storage_error;
+      if (!cached) return cached.error();
+      const auto& images = *cached.value();
+      if (!images) {
+        RuleOperationEvent event;
+        event.rule_id = rule.id;
+        event.stage = RuleOperationStage::kEnumerate;
+        event.error = images.error();
+        if (Error e = detail::append_row(report.events, std::move(event))) return e;
+      } else {
+        for (const auto& named : images.value()) {
+          RuleOperationEvent event;
+          event.rule_id = rule.id;
+          event.image = named.image;
+          if (Error e = detail::assign_text(event.path, named.path)) return e;
+          event.stage = RuleOperationStage::kInstall;
+          if (Error e = detail::append_row(report.events, std::move(event))) return e;
         }
-        // No binding/handle storage changes until the batch has returned: its
-        // pointers refer to the existing owning strings and handles. The batch's
-        // own allocation failures also precede every installation.
-        if (Error e = detail::small_vec_error(verification.try_reserve(report.events.size())))
-          return e;
-        if (Error e =
-                detail::small_vec_error(verification_events.try_reserve(report.events.size())))
-          return e;
-        for (size_t i = 0; i < report.events.size(); ++i) {
-          auto& event = report.events[i];
-          if (event.stage == RuleOperationStage::kEnumerate || event.image.instance_token != 0)
-            continue;
-          const size_t index = find_binding(event.rule_id, event.image);
-          if (index == ~size_t{0} || bindings_[index].state != RuleState::kInstalled) continue;
-          event.stage = RuleOperationStage::kVerify;
-          event.binding_index = index;
-          verification.push_reserved({&handles_[index],
-                                      event.image,
-                                      bindings_[index].path.c_str(),
-                                      event.path.c_str(),
-                                      {},
-                                      {}});
-          verification_events.push_reserved(i);
-        }
-        return detail::verify_installed_bindings(verification.data(), verification.size(), nullptr,
-                                                 cache);
-      });
+      }
+    }
+    // No binding/handle storage changes until the batch has returned: its
+    // pointers refer to the existing owning strings and handles. The batch's
+    // own allocation failures also precede every installation.
+    if (Error e = detail::small_vec_error(verification.try_reserve(report.events.size()))) return e;
+    if (Error e = detail::small_vec_error(verification_events.try_reserve(report.events.size())))
+      return e;
+    for (size_t i = 0; i < report.events.size(); ++i) {
+      auto& event = report.events[i];
+      if (event.stage == RuleOperationStage::kEnumerate || event.image.instance_token != 0)
+        continue;
+      const size_t index = find_binding(event.rule_id, event.image);
+      if (index == ~size_t{0} || bindings_[index].state != RuleState::kInstalled) continue;
+      event.stage = RuleOperationStage::kVerify;
+      event.binding_index = index;
+      verification.push_reserved({&handles_[index],
+                                  event.image,
+                                  bindings_[index].path.c_str(),
+                                  event.path.c_str(),
+                                  {},
+                                  {}});
+      verification_events.push_reserved(i);
+    }
+    return detail::verify_installed_bindings(verification.data(), verification.size(), nullptr,
+                                             cache);
+  });
   if (prepared) return report_failure(report, prepared, 0);
   RuleSummary summary;
   for (size_t i = 0; i < verification.size(); ++i) {
@@ -813,19 +788,19 @@ RuleSummary RuleSet::refresh_impl(RuleOperationReport& report, MapsCache* cache,
 }
 RuleSummary RuleSet::refresh(RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
   return refresh_impl(report, nullptr);
 }
 RuleSummary RuleSet::refresh_cached(MapsCache& cache, RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return refresh_impl(report, &cache);
 }
 
 RuleSummary RuleSet::notify_loaded_impl(const ImageView& image, const char* path,
                                         RuleOperationReport& report, MapsCache* cache) {
-  if (detail::process_entry()) return {0, 0, 1, 0};
+  if (Error err = detail::process_entry()) return report_failure(report, err, 0);
 
   // Inputs may refer to the previous report's owned metadata.
   RuleOperationReport previous = std::move(report);
@@ -833,7 +808,7 @@ RuleSummary RuleSet::notify_loaded_impl(const ImageView& image, const char* path
   reset_report(report);
   if (image.instance_token == 0)
     return report_failure(report, Error::Make(ErrorCode::kInvalidArgument), 0);
-  const Error error = detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+  const Error error = detail::checked_call([&]() noexcept -> Error {
     for (auto& rule : rules_) {
       if (rule.removed) continue;
       rebind_selector(rule);
@@ -867,14 +842,14 @@ RuleSummary RuleSet::notify_loaded_impl(const ImageView& image, const char* path
 RuleSummary RuleSet::notify_loaded(const ImageView& image, const char* path,
                                    RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return notify_loaded_impl(image, path, report, nullptr);
 }
 RuleSummary RuleSet::notify_loaded_cached(MapsCache& cache, const ImageView& image,
                                           const char* path, RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return notify_loaded_impl(image, path, report, &cache);
 }
@@ -882,27 +857,26 @@ RuleSummary RuleSet::notify_loaded_cached(MapsCache& cache, const ImageView& ima
 Error RuleSet::prepare_undo_report(RuleOperationReport& report, uint64_t rule_id,
                                    const ImageView* image, RuleOperationStage stage) const {
   reset_report(report);
-  report.preparation_error =
-      detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
-        for (size_t n = bindings_.size(); n-- > 0;) {
-          const auto& binding = bindings_[n];
-          if (!handles_[n].valid() || (rule_id != 0 && binding.rule_id != rule_id) ||
-              (image && !same_image(*image, binding.image)))
-            continue;
-          RuleOperationEvent event;
-          event.rule_id = binding.rule_id;
-          event.image = binding.image;
-          if (Error e = detail::assign_text(event.path, binding.path)) return e;
-          event.stage = stage;
-          event.binding_index = n;
-          event.attempted = true;
-          if (stage == RuleOperationStage::kAbandon) {
-            if (Error error = query_recovery(handles_[n], &event.recovery)) return error;
-          }
-          if (Error e = detail::append_row(report.events, std::move(event))) return e;
-        }
-        return Error::Ok();
-      });
+  report.preparation_error = detail::checked_call([&]() noexcept -> Error {
+    for (size_t n = bindings_.size(); n-- > 0;) {
+      const auto& binding = bindings_[n];
+      if (!handles_[n].valid() || (rule_id != 0 && binding.rule_id != rule_id) ||
+          (image && !same_image(*image, binding.image)))
+        continue;
+      RuleOperationEvent event;
+      event.rule_id = binding.rule_id;
+      event.image = binding.image;
+      if (Error e = detail::assign_text(event.path, binding.path)) return e;
+      event.stage = stage;
+      event.binding_index = n;
+      event.attempted = true;
+      if (stage == RuleOperationStage::kAbandon) {
+        if (Error error = query_recovery(handles_[n], &event.recovery)) return error;
+      }
+      if (Error e = detail::append_row(report.events, std::move(event))) return e;
+    }
+    return Error::Ok();
+  });
   if (report.preparation_error) report.events.clear();
   return report.preparation_error;
 }
@@ -927,7 +901,7 @@ void RuleSet::finish_undo_report(RuleOperationReport& report) const {
 
 RuleSummary RuleSet::release_image_impl(const ImageView& image, RuleOperationReport& report,
                                         MapsCache* cache) {
-  if (detail::process_entry()) return {0, 0, 1, 0};
+  if (Error err = detail::process_entry()) return report_failure(report, err, 0);
 
   const ImageView target = image;  // image may live in the report being replaced.
   if (Error e = prepare_undo_report(report, 0, &target, RuleOperationStage::kRestore))
@@ -938,21 +912,21 @@ RuleSummary RuleSet::release_image_impl(const ImageView& image, RuleOperationRep
 }
 RuleSummary RuleSet::release_image(const ImageView& image, RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return release_image_impl(image, report, nullptr);
 }
 RuleSummary RuleSet::release_image_cached(MapsCache& cache, const ImageView& image,
                                           RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return release_image_impl(image, report, &cache);
 }
 
 RuleSummary RuleSet::notify_unloading_impl(const ImageView& image, RuleOperationReport& report,
                                            MapsCache* cache) {
-  if (detail::process_entry()) return {0, 0, 1, 0};
+  if (Error err = detail::process_entry()) return report_failure(report, err, 0);
 
   if (image.instance_token == 0)
     return report_failure(report, Error::Make(ErrorCode::kInvalidArgument), 0);
@@ -960,21 +934,21 @@ RuleSummary RuleSet::notify_unloading_impl(const ImageView& image, RuleOperation
 }
 RuleSummary RuleSet::notify_unloading(const ImageView& image, RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return notify_unloading_impl(image, report, nullptr);
 }
 RuleSummary RuleSet::notify_unloading_cached(MapsCache& cache, const ImageView& image,
                                              RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return notify_unloading_impl(image, report, &cache);
 }
 
 RuleSummary RuleSet::remove_rule_impl(uint64_t rule_id, RuleOperationReport& report,
                                       MapsCache* cache) {
-  if (detail::process_entry()) return {0, 0, 1, 0};
+  if (Error err = detail::process_entry()) return report_failure(report, err, 0);
 
   if (find_rule(rule_id) == nullptr)
     return report_failure(report, Error::Make(ErrorCode::kInvalidArgument),
@@ -987,20 +961,20 @@ RuleSummary RuleSet::remove_rule_impl(uint64_t rule_id, RuleOperationReport& rep
 }
 RuleSummary RuleSet::remove_rule(uint64_t rule_id, RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return remove_rule_impl(rule_id, report, nullptr);
 }
 RuleSummary RuleSet::remove_rule_cached(MapsCache& cache, uint64_t rule_id,
                                         RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return remove_rule_impl(rule_id, report, &cache);
 }
 
 RuleSummary RuleSet::unhook_impl(RuleOperationReport& report, MapsCache* cache) {
-  if (detail::process_entry()) return {0, 0, 1, 0};
+  if (Error err = detail::process_entry()) return report_failure(report, err, 0);
 
   if (Error e = prepare_undo_report(report, 0, nullptr, RuleOperationStage::kRestore))
     return {0, 0, 1, retained_for()};
@@ -1010,21 +984,21 @@ RuleSummary RuleSet::unhook_impl(RuleOperationReport& report, MapsCache* cache) 
 }
 RuleSummary RuleSet::unhook(RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
   return unhook_impl(report, nullptr);
 }
 RuleSummary RuleSet::unhook_cached(MapsCache& cache, RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
   return unhook_impl(report, &cache);
 }
 
 RuleSummary RuleSet::abandon(RuleOperationReport& report) {
   yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return {0, 0, 1, 0};
+  if (Error err = admission.error()) return report_failure(report, err, 0);
 
-  if (detail::process_entry()) return {0, 0, 1, 0};
+  if (Error err = detail::process_entry()) return report_failure(report, err, 0);
   if (Error e = prepare_undo_report(report, 0, nullptr, RuleOperationStage::kAbandon))
     return {0, 0, 1, retained_for()};
   auto summary = abandon();
@@ -1038,6 +1012,7 @@ namespace yukiplt {
 RuleSummary RuleSet::refresh_cached(MapsCache& cache, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return refresh_cached(cache);
 }
@@ -1045,6 +1020,7 @@ RuleSummary RuleSet::release_image_cached(MapsCache& cache, const ImageView& ima
                                           Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return release_image_cached(cache, image);
 }
@@ -1052,6 +1028,7 @@ RuleSummary RuleSet::notify_loaded_cached(MapsCache& cache, const ImageView& ima
                                           const char* path, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return notify_loaded_cached(cache, image, path);
 }
@@ -1059,6 +1036,7 @@ RuleSummary RuleSet::notify_unloading_cached(MapsCache& cache, const ImageView& 
                                              Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return notify_unloading_cached(cache, image);
 }
@@ -1066,12 +1044,14 @@ RuleSummary RuleSet::remove_rule_cached(MapsCache& cache, uint64_t rule_id,
                                         Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return remove_rule_cached(cache, rule_id);
 }
 RuleSummary RuleSet::unhook_cached(MapsCache& cache, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return unhook_cached(cache);
 }
@@ -1079,7 +1059,8 @@ RuleSummary RuleSet::refresh_cached(MapsCache& cache, RuleOperationReport& repor
                                     Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return refresh_cached(cache, report);
 }
 RuleSummary RuleSet::notify_loaded_cached(MapsCache& cache, const ImageView& image,
@@ -1087,110 +1068,130 @@ RuleSummary RuleSet::notify_loaded_cached(MapsCache& cache, const ImageView& ima
                                           Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return notify_loaded_cached(cache, image, path, report);
 }
 RuleSummary RuleSet::release_image_cached(MapsCache& cache, const ImageView& image,
                                           RuleOperationReport& report, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return release_image_cached(cache, image, report);
 }
 RuleSummary RuleSet::notify_unloading_cached(MapsCache& cache, const ImageView& image,
                                              RuleOperationReport& report, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return notify_unloading_cached(cache, image, report);
 }
 RuleSummary RuleSet::remove_rule_cached(MapsCache& cache, uint64_t rule_id,
                                         RuleOperationReport& report, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return remove_rule_cached(cache, rule_id, report);
 }
 RuleSummary RuleSet::unhook_cached(MapsCache& cache, RuleOperationReport& report,
                                    Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return unhook_cached(cache, report);
 }
 RuleSetStatistics RuleSet::statistics(Error& admission_error) const noexcept {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {};
-  return statistics();
+  RuleSetStatistics result{rules_.size(), 0, bindings_.size(), retained_for()};
+  for (const auto& rule : rules_)
+    if (!rule.removed) ++result.active_rules;
+  return result;
 }
 RuleSummary RuleSet::abandon(RuleOperationReport& report, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return abandon(report);
 }
 RuleSummary RuleSet::unhook(RuleOperationReport& report, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return unhook(report);
 }
 RuleSummary RuleSet::remove_rule(uint64_t rule_id, RuleOperationReport& report,
                                  Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return remove_rule(rule_id, report);
 }
 RuleSummary RuleSet::release_image(const ImageView& image, RuleOperationReport& report,
                                    Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return release_image(image, report);
 }
 RuleSummary RuleSet::notify_unloading(const ImageView& image, RuleOperationReport& report,
                                       Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return notify_unloading(image, report);
 }
 RuleSummary RuleSet::notify_loaded(const ImageView& image, const char* path,
                                    RuleOperationReport& report, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return notify_loaded(image, path, report);
 }
 RuleSummary RuleSet::refresh(RuleOperationReport& report, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
-  if (admission_error) return {0, 0, 1, 0};
+  if (!admission_error) admission_error = detail::process_entry();
+  if (admission_error) return report_failure(report, admission_error, 0);
   return refresh(report);
 }
 RuleSummary RuleSet::abandon(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return abandon();
 }
 RuleSummary RuleSet::unhook(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return unhook();
 }
 RuleSummary RuleSet::remove_rule(uint64_t rule_id, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return remove_rule(rule_id);
 }
 RuleSummary RuleSet::notify_unloading(const ImageView& image, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return notify_unloading(image);
 }
@@ -1198,18 +1199,21 @@ RuleSummary RuleSet::notify_loaded(const ImageView& image, const char* path,
                                    Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return notify_loaded(image, path);
 }
 RuleSummary RuleSet::release_image(const ImageView& image, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return release_image(image);
 }
 RuleSummary RuleSet::refresh(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return refresh();
 }

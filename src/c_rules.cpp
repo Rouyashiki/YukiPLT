@@ -6,7 +6,7 @@
 #include "result_storage.hpp"
 #include "yukiplt.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Embedded C rule reports must be compiled with -fno-exceptions"
 #endif
 
@@ -48,7 +48,11 @@ static_assert(YUKIPLT_C_RULE_VERIFY == 7 &&
               static_cast<uint32_t>(RuleOperationStage::kVerify) == 7);
 struct Rules final : TypedObject<Kind::kRules> {
   RuleSet value;
-  bool can_destroy() const noexcept override { return value.statistics().active_handles == 0; }
+  bool can_destroy() const noexcept override {
+    Error err = Error::Ok();
+    const auto s = value.statistics(err);
+    return !err && s.active_handles == 0;
+  }
 };
 struct Report final : TypedObject<Kind::kRuleReport> {
   RuleOperationReport value;
@@ -89,7 +93,7 @@ Error first_failure(const RuleSummary& summary, const RuleOperationReport& repor
 }
 template <typename F>
 yukiplt_c_error run(yukiplt_c_rules* h, yukiplt_c_rule_report* out, F&& f) noexcept {
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!h || !out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token) return invalid();
     auto rules_result = get<Rules>(h, Kind::kRules);
@@ -101,19 +105,10 @@ yukiplt_c_error run(yukiplt_c_rules* h, yukiplt_c_rule_report* out, F&& f) noexc
     if (!token) return token.error();
     // The report remains readable even when the operation fails.
     out->token = token.value();
-    auto result = detail::contain_sdk_errors(
-        [&]() -> Result<RuleSummary> { return f(rules->value, report->value); });
-    Error error;
-    if (result) {
-      const auto& summary = result.value();
-      report->info.summary = {summary.attempted, summary.succeeded, summary.failed,
-                              summary.retained};
-      report->info.preparation_error = converted(report->value.preparation_error);
-      error = first_failure(summary, report->value);
-    } else {
-      error = result.error();
-      report->info.summary.failed = 1;
-    }
+    const RuleSummary summary = f(rules->value, report->value);
+    report->info.summary = {summary.attempted, summary.succeeded, summary.failed, summary.retained};
+    report->info.preparation_error = converted(report->value.preparation_error);
+    const Error error = first_failure(summary, report->value);
     report->info.operation_error = converted(error);
     return error;
   });
@@ -121,7 +116,7 @@ yukiplt_c_error run(yukiplt_c_rules* h, yukiplt_c_rule_report* out, F&& f) noexc
 template <typename S>
 yukiplt_c_error add(yukiplt_c_rules* h, const yukiplt_c_image_selector* f, const S* selected,
                     void* replacement, void** originals, size_t capacity, uint64_t* id) noexcept {
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!h || !f || !selected || !id) return Error::Make(ErrorCode::kNullPointer);
     if (!valid_filter(*f) || !valid(*selected)) return invalid();
     auto rules_result = get<Rules>(h, Kind::kRules);
@@ -142,7 +137,7 @@ yukiplt_c_error yukiplt_c_rules_create(yukiplt_c_rules* out) noexcept {
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token) return invalid();
     auto token = publish(detail::try_make_shared<Rules>());
@@ -156,7 +151,7 @@ yukiplt_c_error yukiplt_c_rules_destroy(yukiplt_c_rules* h) noexcept {
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+  return checked_boundary([&]() noexcept {
     return h ? destroy(h->token, Kind::kRules) : Error::Make(ErrorCode::kNullPointer);
   });
 }
@@ -245,7 +240,7 @@ yukiplt_c_error yukiplt_c_rules_prune_history(yukiplt_c_rules* h, size_t* remove
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!h || !removed) return Error::Make(ErrorCode::kNullPointer);
     auto rules_result = get<Rules>(h, Kind::kRules);
     if (!rules_result) return rules_result.error();
@@ -262,12 +257,14 @@ yukiplt_c_error yukiplt_c_rules_get_statistics(const yukiplt_c_rules* h,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!h || !out) return Error::Make(ErrorCode::kNullPointer);
     auto rules_result = get<Rules>(h, Kind::kRules);
     if (!rules_result) return rules_result.error();
     auto& rules = rules_result.value();
-    auto s = rules->value.statistics();
+    Error err = Error::Ok();
+    auto s = rules->value.statistics(err);
+    if (err) return err;
     *out = {s.registered_rules, s.active_rules, s.bindings, s.active_handles};
     return Error::Ok();
   });
@@ -278,7 +275,7 @@ yukiplt_c_error yukiplt_c_rules_get_rule_statistics(const yukiplt_c_rules* h, ui
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!h || !out) return Error::Make(ErrorCode::kNullPointer);
     auto rules_result = get<Rules>(h, Kind::kRules);
     if (!rules_result) return rules_result.error();
@@ -298,7 +295,7 @@ yukiplt_c_error yukiplt_c_rules_snapshot_bindings(const yukiplt_c_rules* h,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!h || !out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token) return invalid();
     auto rules_result = get<Rules>(h, Kind::kRules);
@@ -312,7 +309,7 @@ yukiplt_c_error yukiplt_c_rule_report_destroy(yukiplt_c_rule_report* h) noexcept
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+  return checked_boundary([&]() noexcept {
     return h ? destroy(h->token, Kind::kRuleReport) : Error::Make(ErrorCode::kNullPointer);
   });
 }
@@ -322,7 +319,7 @@ yukiplt_c_error yukiplt_c_rule_report_get_info(const yukiplt_c_rule_report* h,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!h || !out) return Error::Make(ErrorCode::kNullPointer);
     auto report_result = get<Report>(h, Kind::kRuleReport);
     if (!report_result) return report_result.error();
@@ -339,7 +336,7 @@ yukiplt_c_error yukiplt_c_rule_report_copy(const yukiplt_c_rule_report* h,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     if (!h) return Error::Make(ErrorCode::kNullPointer);
     auto report_result = get<Report>(h, Kind::kRuleReport);
     if (!report_result) return report_result.error();
@@ -376,7 +373,7 @@ yukiplt_c_error yukiplt_c_rules_refresh_cached(const yukiplt_c_maps_cache* cache
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     auto lease = get_cache(cache);
     if (!lease) return lease.error();
     auto result = run(h, out, [&](RuleSet& r, RuleOperationReport& report) {
@@ -391,7 +388,7 @@ yukiplt_c_error yukiplt_c_rules_unhook_cached(const yukiplt_c_maps_cache* cache,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     auto lease = get_cache(cache);
     if (!lease) return lease.error();
     auto result = run(h, out, [&](RuleSet& r, RuleOperationReport& report) {
@@ -408,7 +405,7 @@ yukiplt_c_error yukiplt_c_rules_release_image_cached(const yukiplt_c_maps_cache*
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
   if (!v) return converted(Error::Make(ErrorCode::kNullPointer));
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     auto lease = get_cache(cache);
     if (!lease) return lease.error();
     auto result = run(h, out, [&](RuleSet& r, RuleOperationReport& report) {
@@ -425,8 +422,8 @@ yukiplt_c_error yukiplt_c_rules_notify_loaded_cached(const yukiplt_c_maps_cache*
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  if (!v) return converted(Error::Make(ErrorCode::kNullPointer));
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  if (!v || !path) return converted(Error::Make(ErrorCode::kNullPointer));
+  return checked_boundary([&]() noexcept -> Error {
     auto lease = get_cache(cache);
     if (!lease) return lease.error();
     auto result = run(h, out, [&](RuleSet& r, RuleOperationReport& report) {
@@ -444,7 +441,7 @@ yukiplt_c_error yukiplt_c_rules_notify_unloading_cached(const yukiplt_c_maps_cac
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
   if (!v) return converted(Error::Make(ErrorCode::kNullPointer));
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     auto lease = get_cache(cache);
     if (!lease) return lease.error();
     auto result = run(h, out, [&](RuleSet& r, RuleOperationReport& report) {
@@ -459,7 +456,7 @@ yukiplt_c_error yukiplt_c_rules_remove_cached(const yukiplt_c_maps_cache* cache,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
+  return checked_boundary([&]() noexcept -> Error {
     auto lease = get_cache(cache);
     if (!lease) return lease.error();
     auto result = run(h, out, [&](RuleSet& r, RuleOperationReport& report) {

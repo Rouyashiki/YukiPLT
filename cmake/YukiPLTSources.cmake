@@ -22,37 +22,41 @@ set(_yukiplt_implementation_sources
     "${CMAKE_CURRENT_LIST_DIR}/../src/rules.cpp"
 )
 set(YUKIPLT_SOURCES "${_yukiplt_implementation_sources}")
-if(NOT YUKIPLT_EMBEDDED)
-    list(APPEND YUKIPLT_SOURCES "${CMAKE_CURRENT_LIST_DIR}/../src/sdk_compat.cpp")
-endif()
+set_property(GLOBAL PROPERTY _YUKIPLT_IMPLEMENTATION_SOURCES "${_yukiplt_implementation_sources}")
 
-# Keep the same compiler contract for production units and SDK tests.
+if(MSVC)
+    set(_yukiplt_exception_flag "/EHs-c-")
+else()
+    set(_yukiplt_exception_flag "-fno-exceptions")
+endif()
+set_property(GLOBAL PROPERTY _YUKIPLT_EXCEPTION_FLAG "${_yukiplt_exception_flag}")
+
+# Only the implementation files receive compiler flags, even in a mixed target.
 function(yukiplt_configure_parsers)
-    get_property(configured DIRECTORY PROPERTY YUKIPLT_PARSERS_CONFIGURED)
+    get_property(configured DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY YUKIPLT_PARSERS_CONFIGURED)
     if(configured)
         return()
     endif()
+    get_property(_yukiplt_sources GLOBAL PROPERTY _YUKIPLT_IMPLEMENTATION_SOURCES)
+    get_property(_yukiplt_exception_flag GLOBAL PROPERTY _YUKIPLT_EXCEPTION_FLAG)
+    set_property(SOURCE ${_yukiplt_sources} DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        APPEND PROPERTY COMPILE_OPTIONS "${_yukiplt_exception_flag}")
+    set_property(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY YUKIPLT_PARSERS_CONFIGURED TRUE)
+endfunction()
+
+function(yukiplt_configure_target target)
+    get_target_property(_target_dir "${target}" SOURCE_DIR)
+    get_property(configured DIRECTORY "${_target_dir}" PROPERTY YUKIPLT_PARSERS_CONFIGURED)
+    if(NOT configured)
+        get_property(_yukiplt_sources GLOBAL PROPERTY _YUKIPLT_IMPLEMENTATION_SOURCES)
+        get_property(_yukiplt_exception_flag GLOBAL PROPERTY _YUKIPLT_EXCEPTION_FLAG)
+        set_property(SOURCE ${_yukiplt_sources} TARGET_DIRECTORY "${target}"
+            APPEND PROPERTY COMPILE_OPTIONS "${_yukiplt_exception_flag}")
+        set_property(DIRECTORY "${_target_dir}" PROPERTY YUKIPLT_PARSERS_CONFIGURED TRUE)
+    endif()
     if(YUKIPLT_EMBEDDED)
-        set(checked_sources "${_yukiplt_implementation_sources}")
-    else()
-        set(checked_sources
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/memory.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/registry.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/imports.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/c_metadata_rows.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/c_store.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/elf.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/fork.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/maps_cache.cpp"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/maps_snapshot.cpp")
+        target_compile_definitions(${target} PUBLIC YUKIPLT_EMBEDDED=1)
     endif()
-    set_property(SOURCE ${checked_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
-    set_property(SOURCE ${checked_sources} APPEND PROPERTY COMPILE_DEFINITIONS YUKIPLT_REQUIRE_NO_EXCEPTIONS=1)
-    if(NOT YUKIPLT_EMBEDDED)
-        set_property(SOURCE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/sdk_compat.cpp"
-            APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
-    endif()
-    set_property(DIRECTORY PROPERTY YUKIPLT_PARSERS_CONFIGURED TRUE)
 endfunction()
 
 # Source embedders may still call the original helper in a child directory.

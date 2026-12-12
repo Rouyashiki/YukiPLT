@@ -9,20 +9,15 @@
 #include <cstdint>
 #include <memory>
 #include <new>
-#include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include "yukiplt.h"
-#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
 #include "yukiplt/detail/checked_array.hpp"
 #include "yukiplt/detail/checked_map.hpp"
 #include "yukiplt/detail/checked_shared.hpp"
 #include "yukiplt/detail/owned_text.hpp"
-#endif
 
 /// \brief Portable ELF type definitions for YukiPLT.
 ///
@@ -552,98 +547,151 @@ namespace yukiplt::detail {
 /// Typed placement addresses intentionally preserve class-specific placement-new
 /// overload resolution; converting them to void* changes valid T/E behavior.
 template <typename T, typename E>
-class [[nodiscard]] Expected {
-  static_assert(!std::is_same_v<T, E>, "T and E must be different types");
-  static_assert(std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_constructible_v<E>,
-                "Expected requires non-throwing move construction");
+struct ExpectedStorage {
+  struct ValueTag {};
+  struct ErrorTag {};
+  struct CopyTag {};
 
- public:
-  Expected(const T& val) : has_value_(true) {  // NOLINT: implicit
+  template <typename U>
+  ExpectedStorage(ValueTag, U&& val) noexcept(std::is_nothrow_constructible_v<T, U&&>)
+      : has_value_(true) {
     // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-    new (&storage_.value) T(val);
+    new (&storage_.value) T(std::forward<U>(val));
   }
-  Expected(T&& val) : has_value_(true) {  // NOLINT: implicit
+  template <typename U>
+  ExpectedStorage(ErrorTag, U&& err) noexcept(std::is_nothrow_constructible_v<E, U&&>)
+      : has_value_(false) {
     // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-    new (&storage_.value) T(std::move(val));
+    new (&storage_.error) E(std::forward<U>(err));
   }
-  Expected(const E& err) : has_value_(false) {  // NOLINT: implicit
-    // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-    new (&storage_.error) E(err);
-  }
-  Expected(E&& err) : has_value_(false) {  // NOLINT: implicit
-    // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-    new (&storage_.error) E(std::move(err));
-  }
-
-  Expected(const Expected& o) : has_value_(o.has_value_) {
+  ExpectedStorage(CopyTag,
+                  const ExpectedStorage& o) noexcept(std::is_nothrow_copy_constructible_v<T> &&
+                                                     std::is_nothrow_copy_constructible_v<E>)
+      : has_value_(o.has_value_) {
     if (has_value_)
       // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-      new (&storage_.value) T(o.storage_.value);
+      new (&storage_.value) T(*std::launder(&o.storage_.value));
     else
       // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-      new (&storage_.error) E(o.storage_.error);
+      new (&storage_.error) E(*std::launder(&o.storage_.error));
   }
-  Expected(Expected&& o) noexcept : has_value_(o.has_value_) {
+  ExpectedStorage(ExpectedStorage&& o) noexcept : has_value_(o.has_value_) {
     if (has_value_)
       // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-      new (&storage_.value) T(std::move(o.storage_.value));
+      new (&storage_.value) T(std::move(*std::launder(&o.storage_.value)));
     else
       // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-      new (&storage_.error) E(std::move(o.storage_.error));
+      new (&storage_.error) E(std::move(*std::launder(&o.storage_.error)));
   }
-
-  Expected& operator=(const Expected& o) {
-    if (this != &o) {
-      // Copy first: an owning value (e.g. ImportSnapshot) can throw while
-      // copying. Destroying the old union member first would leave this
-      // object claiming a value whose construction never completed.
-      static_assert(
-          std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_constructible_v<E>,
-          "Expected copy assignment needs a non-throwing commit");
-      Expected copy(o);
-      *this = std::move(copy);
-    }
-    return *this;
-  }
-  Expected& operator=(Expected&& o) noexcept {
+  ExpectedStorage& operator=(ExpectedStorage&& o) noexcept {
     if (this != &o) {
       destroy();
       has_value_ = o.has_value_;
       if (has_value_)
         // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-        new (&storage_.value) T(std::move(o.storage_.value));
+        new (&storage_.value) T(std::move(*std::launder(&o.storage_.value)));
       else
         // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-        new (&storage_.error) E(std::move(o.storage_.error));
+        new (&storage_.error) E(std::move(*std::launder(&o.storage_.error)));
     }
     return *this;
   }
+  ~ExpectedStorage() { destroy(); }
 
-  ~Expected() { destroy(); }
+  void destroy() noexcept {
+    if (has_value_)
+      std::launder(&storage_.value)->~T();
+    else
+      std::launder(&storage_.error)->~E();
+  }
+
+  union Storage {
+    T value;
+    E error;
+    Storage() {}   // NOLINT: leave uninitialized
+    ~Storage() {}  // NOLINT: destroyed by ExpectedStorage
+  } storage_;
+  bool has_value_;
+};
+
+template <typename T, typename E,
+          bool Copyable = std::is_copy_constructible_v<T> && std::is_copy_constructible_v<E>>
+struct ExpectedCopyBase : ExpectedStorage<T, E> {
+  using ExpectedStorage<T, E>::ExpectedStorage;
+  ExpectedCopyBase(const ExpectedCopyBase&) = delete;
+  ExpectedCopyBase(ExpectedCopyBase&&) noexcept = default;
+  ExpectedCopyBase& operator=(const ExpectedCopyBase&) = delete;
+  ExpectedCopyBase& operator=(ExpectedCopyBase&&) noexcept = default;
+};
+
+template <typename T, typename E>
+struct ExpectedCopyBase<T, E, true> : ExpectedStorage<T, E> {
+  using Base = ExpectedStorage<T, E>;
+  using Base::Base;
+  ExpectedCopyBase(const ExpectedCopyBase& o) : Base(typename Base::CopyTag{}, o) {}
+  ExpectedCopyBase(ExpectedCopyBase&&) noexcept = default;
+  ExpectedCopyBase& operator=(const ExpectedCopyBase& o) {
+    if (this != &o) {
+      static_assert(
+          std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_constructible_v<E>,
+          "Expected copy assignment needs a non-throwing commit");
+      ExpectedCopyBase copy(o);
+      *this = std::move(copy);
+    }
+    return *this;
+  }
+  ExpectedCopyBase& operator=(ExpectedCopyBase&&) noexcept = default;
+};
+
+template <typename T, typename E>
+class [[nodiscard]] Expected : private ExpectedCopyBase<T, E> {
+  using Base = ExpectedCopyBase<T, E>;
+  using Base::has_value_;
+  using Base::storage_;
+
+  static_assert(!std::is_same_v<T, E>, "T and E must be different types");
+  static_assert(std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_constructible_v<E>,
+                "Expected requires non-throwing move construction");
+
+ public:
+  template <typename U = T, std::enable_if_t<std::is_copy_constructible_v<U>, int> = 0>
+  Expected(const T& val) : Base(typename Base::ValueTag{}, val) {}  // NOLINT: implicit
+  Expected(T&& val) noexcept(std::is_nothrow_move_constructible_v<T>)
+      : Base(typename Base::ValueTag{}, std::move(val)) {}  // NOLINT: implicit
+  template <typename U = E, std::enable_if_t<std::is_copy_constructible_v<U>, int> = 0>
+  Expected(const E& err) : Base(typename Base::ErrorTag{}, err) {}  // NOLINT: implicit
+  Expected(E&& err) noexcept(std::is_nothrow_move_constructible_v<E>)
+      : Base(typename Base::ErrorTag{}, std::move(err)) {}  // NOLINT: implicit
+
+  Expected(const Expected&) = default;
+  Expected(Expected&&) noexcept = default;
+  Expected& operator=(const Expected&) = default;
+  Expected& operator=(Expected&&) noexcept = default;
+  ~Expected() = default;
 
   [[nodiscard]] bool has_value() const noexcept { return has_value_; }
   [[nodiscard]] explicit operator bool() const noexcept { return has_value_; }
 
   [[nodiscard]] T& value() & {
     assert(has_value_);
-    return storage_.value;
+    return *std::launder(&storage_.value);
   }
   [[nodiscard]] const T& value() const& {
     assert(has_value_);
-    return storage_.value;
+    return *std::launder(&storage_.value);
   }
   [[nodiscard]] T&& value() && {
     assert(has_value_);
-    return std::move(storage_.value);
+    return std::move(*std::launder(&storage_.value));
   }
 
   [[nodiscard]] E& error() & {
     assert(!has_value_);
-    return storage_.error;
+    return *std::launder(&storage_.error);
   }
   [[nodiscard]] const E& error() const& {
     assert(!has_value_);
-    return storage_.error;
+    return *std::launder(&storage_.error);
   }
 
   /// Transform the value with f, propagating errors.
@@ -652,70 +700,95 @@ class [[nodiscard]] Expected {
     using U = decltype(f(std::declval<const T&>()));
     if (has_value_) {
       if constexpr (std::is_void_v<U>) {
-        f(storage_.value);
+        f(*std::launder(&storage_.value));
         return Expected<void, E>();
       } else {
-        return Expected<U, E>(f(storage_.value));
+        return Expected<U, E>(f(*std::launder(&storage_.value)));
       }
     }
-    return Expected<U, E>(storage_.error);
+    return Expected<U, E>(*std::launder(&storage_.error));
   }
 
   /// Chain with a function returning Expected<U, E>, propagating errors.
   template <typename F>
   auto and_then(F&& f) const& -> decltype(f(std::declval<const T&>())) {
-    if (has_value_) return f(storage_.value);
+    if (has_value_) return f(*std::launder(&storage_.value));
     using Ret = decltype(f(std::declval<const T&>()));
-    return Ret(storage_.error);
+    return Ret(*std::launder(&storage_.error));
   }
-
- private:
-  void destroy() {
-    if (has_value_)
-      storage_.value.~T();
-    else
-      storage_.error.~E();
-  }
-
-  union Storage {
-    T value;
-    E error;
-    Storage() {}   // NOLINT: leave uninitialized
-    ~Storage() {}  // NOLINT: destroyed by Expected
-  } storage_;
-  bool has_value_;
 };
 
-/// Specialization for Expected<void, E>.
 template <typename E>
-class [[nodiscard]] Expected<void, E> {
-  static_assert(std::is_nothrow_move_constructible_v<E>,
-                "Expected requires non-throwing move construction");
-
- public:
-  Expected() : has_value_(true) {}                                  // NOLINT
-  Expected(const E& err) : has_value_(false), error_(err) {}        // NOLINT: implicit
-  Expected(E&& err) : has_value_(false), error_(std::move(err)) {}  // NOLINT: implicit
-
-  Expected(const Expected&) = default;
-  Expected(Expected&&) noexcept = default;
-  Expected& operator=(const Expected& other) {
-    if (this != &other) {
-      Expected copy(other);
-      *this = std::move(copy);
-    }
-    return *this;
-  }
-  Expected& operator=(Expected&& other) noexcept {
+struct ExpectedVoidStorage {
+  explicit ExpectedVoidStorage(bool has_value) noexcept(std::is_nothrow_default_constructible_v<E>)
+      : has_value_(has_value) {}
+  ExpectedVoidStorage(bool has_value, const E& err) : has_value_(has_value), error_(err) {}
+  ExpectedVoidStorage(bool has_value, E&& err) noexcept
+      : has_value_(has_value), error_(std::move(err)) {}
+  ExpectedVoidStorage(const ExpectedVoidStorage&) = default;
+  ExpectedVoidStorage(ExpectedVoidStorage&& other) noexcept
+      : has_value_(other.has_value_), error_(std::move(*std::launder(&other.error_))) {}
+  ExpectedVoidStorage& operator=(const ExpectedVoidStorage&) = default;
+  ExpectedVoidStorage& operator=(ExpectedVoidStorage&& other) noexcept {
     if (this != &other) {
       // Commit with the constrained constructor, not E::operator=.
-      error_.~E();
+      std::launder(&error_)->~E();
       // NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
-      new (&error_) E(std::move(other.error_));
+      new (&error_) E(std::move(*std::launder(&other.error_)));
       has_value_ = other.has_value_;
     }
     return *this;
   }
+  ~ExpectedVoidStorage() = default;
+  bool has_value_;
+  E error_{};
+};
+
+template <typename E, bool Copyable = std::is_copy_constructible_v<E>>
+struct ExpectedVoidCopyBase : ExpectedVoidStorage<E> {
+  using ExpectedVoidStorage<E>::ExpectedVoidStorage;
+  ExpectedVoidCopyBase(const ExpectedVoidCopyBase&) = delete;
+  ExpectedVoidCopyBase(ExpectedVoidCopyBase&&) noexcept = default;
+  ExpectedVoidCopyBase& operator=(const ExpectedVoidCopyBase&) = delete;
+  ExpectedVoidCopyBase& operator=(ExpectedVoidCopyBase&&) noexcept = default;
+};
+
+template <typename E>
+struct ExpectedVoidCopyBase<E, true> : ExpectedVoidStorage<E> {
+  using ExpectedVoidStorage<E>::ExpectedVoidStorage;
+  ExpectedVoidCopyBase(const ExpectedVoidCopyBase&) = default;
+  ExpectedVoidCopyBase(ExpectedVoidCopyBase&&) noexcept = default;
+  ExpectedVoidCopyBase& operator=(const ExpectedVoidCopyBase& other) {
+    if (this != &other) {
+      ExpectedVoidCopyBase copy(other);
+      *this = std::move(copy);
+    }
+    return *this;
+  }
+  ExpectedVoidCopyBase& operator=(ExpectedVoidCopyBase&&) noexcept = default;
+};
+
+/// Specialization for Expected<void, E>.
+template <typename E>
+class [[nodiscard]] Expected<void, E> : private ExpectedVoidCopyBase<E> {
+  using Base = ExpectedVoidCopyBase<E>;
+  using Base::error_;
+  using Base::has_value_;
+
+  static_assert(std::is_nothrow_move_constructible_v<E>,
+                "Expected requires non-throwing move construction");
+
+ public:
+  Expected() noexcept(std::is_nothrow_default_constructible_v<E>) : Base(true) {}  // NOLINT
+  template <typename U = E, std::enable_if_t<std::is_copy_constructible_v<U>, int> = 0>
+  Expected(const E& err) : Base(false, err) {}  // NOLINT: implicit
+  Expected(E&& err) noexcept(std::is_nothrow_move_constructible_v<E>)
+      : Base(false, std::move(err)) {}  // NOLINT: implicit
+
+  Expected(const Expected&) = default;
+  Expected(Expected&&) noexcept = default;
+  Expected& operator=(const Expected&) = default;
+  Expected& operator=(Expected&&) noexcept = default;
 
   [[nodiscard]] bool has_value() const noexcept { return has_value_; }
   [[nodiscard]] explicit operator bool() const noexcept { return has_value_; }
@@ -724,16 +797,12 @@ class [[nodiscard]] Expected<void, E> {
 
   [[nodiscard]] E& error() & {
     assert(!has_value_);
-    return error_;
+    return *std::launder(&error_);
   }
   [[nodiscard]] const E& error() const& {
     assert(!has_value_);
-    return error_;
+    return *std::launder(&error_);
   }
-
- private:
-  bool has_value_;
-  E error_{};
 };
 
 }  // namespace yukiplt::detail
@@ -763,25 +832,26 @@ YUKIPLT_API void* load_original(void* const* storage) noexcept;
 // misuse, not attacks; entropy failure rejects installation.
 // See docs/integration.md and docs/lifecycle.md.
 
+// Checked storage is not layout-compatible with the former STL objects.
+// Version the owning classes and their producers, including functions whose
+// return type alone would not distinguish them at link time.
+#define YUKIPLT_CPP_STORAGE_ABI_VERSION 2
+inline namespace v2 {
 struct NamedImage;
+}  // namespace v2
 struct RecoveryDiagnostic;
 namespace detail {
 struct MapsCacheState;
 struct MapsCacheAccess;
-#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
 using MapsCacheOwner = CheckedShared<MapsCacheState>;
 using ResultText = OwnedText;
 template <typename T>
 using ResultRows = CheckedSmallVec<T, 0>;
-inline constexpr bool kCheckedResults = true;
-#else
-using MapsCacheOwner = std::shared_ptr<MapsCacheState>;
-using ResultText = std::string;
-template <typename T>
-using ResultRows = std::vector<T>;
-inline constexpr bool kCheckedResults = false;
-#endif
 }  // namespace detail
+
+inline namespace v2 {
+using detail::ResultRows;
+using detail::ResultText;
 
 // Owning permission snapshot. Serialize access, including moves and destruction.
 // The host keeps relevant mappings stable from capture through their last use.
@@ -801,6 +871,7 @@ class MapsCache {
   friend struct detail::MapsCacheAccess;
   detail::MapsCacheOwner state_;
 };
+}  // namespace v2
 using ForkConfig = yukiplt_c_fork_config;
 using ForkStatus = yukiplt_c_fork_status;
 YUKIPLT_API Error enable_atfork(const ForkConfig&) noexcept;
@@ -830,6 +901,7 @@ struct ImageView {
   uint64_t instance_token = 0;               ///< 0 = system-linker image; else custom load id.
 };
 
+inline namespace v2 {
 /// One named YUKIPLT_RELOC_JUMP_SLOT record, copied from DT_JMPREL.
 /// Addresses and indices are diagnostic metadata, not an installation token.
 struct ImportInfo {
@@ -880,6 +952,7 @@ struct VersionedImportSnapshot {
 /// Like inspect_imports(), also validates/copies VERSYM, VERNEED and VERDEF.
 /// Missing version metadata is represented explicitly, not guessed from names.
 YUKIPLT_API Result<VersionedImportSnapshot> inspect_versioned_imports(const ImageView& image);
+}  // namespace v2
 
 enum class VersionMatch : uint8_t { kAny, kUnversioned, kExact };
 enum class HiddenMatch : uint8_t { kAny, kNonHidden, kHidden };
@@ -898,9 +971,11 @@ struct ImportSelector {
   size_t relocation_index = ~size_t{0};  ///< ~0: any DT_JMPREL index.
 };
 
+inline namespace v2 {
 /// Read-only unique selection. Result addresses remain diagnostic snapshots.
 YUKIPLT_API Result<VersionedImport> find_import(const ImageView& image,
                                                 const ImportSelector& selector);
+}  // namespace v2
 
 struct SelectedHookRequest {
   ImportSelector target;
@@ -1055,6 +1130,7 @@ enum class RelocationSource : uint8_t {
   kAndroidRel = 4
 };
 
+inline namespace v2 {
 /// One function import, with its relocation source and type.  `base` carries the
 /// name, symbol index, version metadata and slot address; `base.import`'s
 /// relocation_index is the index within `source`'s own table.
@@ -1073,6 +1149,8 @@ struct FunctionImportSnapshot {
   size_t skipped_relocations = 0;
 };
 
+}  // namespace v2
+
 /// Selector for a function import.  `sources` and `types` are bitmasks that must
 /// both be non-zero — naming them is the explicit opt-in.  `index_source` scopes
 /// `base.relocation_index` (when not ~0) to one table.
@@ -1089,6 +1167,7 @@ struct FunctionHookRequest {
   void** out_original = nullptr;
 };
 
+inline namespace v2 {
 // Copy owning function-import metadata from a nonzero valid source mask.
 // No GOT access, permissions or ownership; optional tables are validated only
 // when selected. All scanned non-NONE records participate in duplicate-slot
@@ -1101,6 +1180,7 @@ YUKIPLT_API Result<FunctionImportSnapshot> inspect_function_imports(const ImageV
 /// Read-only unique selection over the scanned sources/types.
 YUKIPLT_API Result<FunctionImport> find_function_import(const ImageView& image,
                                                         const FunctionImportSelector& selector);
+}  // namespace v2
 
 /// Install one / several function hooks on one image, same transaction,
 /// ownership, recovery and original-pointer contract as hook_import()/
@@ -1166,7 +1246,8 @@ YUKIPLT_API Error query(const HookHandle& handle, SlotReport* out, size_t cap, s
 // System images are rejected. Call before unmapping the custom instance.
 YUKIPLT_API Error forget_image(const ImageView& custom_image);
 
-/// Path-bound system-image entry points. NamedImage (session.h) owns the exact
+inline namespace v2 {
+/// Path-bound system-image entry points. NamedImage owns the exact
 /// dlpi_name obtained during discovery. An empty path is an exact name; it does
 /// not disable matching. Custom-image tokens and embedded NUL paths are rejected.
 /// The view and path must both match under the linker lock before metadata is
@@ -1202,6 +1283,8 @@ YUKIPLT_API Result<FunctionImportSnapshot> find_function_imports(
 YUKIPLT_API Result<FunctionImportSnapshot> find_function_imports_named(
     const NamedImage& image, const FunctionImportSelector* selectors, size_t count,
     size_t* failed_index = nullptr);
+}  // namespace v2
+
 YUKIPLT_API HookResult hook_named(const NamedImage& image, const char* symbol_name,
                                   void* replacement, void** out_original,
                                   SlotReport* report = nullptr);
@@ -1293,8 +1376,8 @@ enum class ErrorCause : uint32_t {
   kProtectFailed = 13,        ///< mprotect failed; the errno is in the Error.
   kExpectedCurrent = 14,      ///< The expected-current precondition did not hold.
   kCasConflict = 15,          ///< Another writer changed a slot during the CAS.
-  kInternalException = 16,    ///< An unexpected internal exception was contained.
-  kHostCallback = 17,         ///< A host callback threw or returned an invalid result.
+  kInternalException = 16,    ///< Reserved for ABI compatibility.
+  kHostCallback = 17,         ///< A host callback reported an error or returned an invalid result.
   kRandomSource = 18,         ///< The handle salt could not be drawn; errno attached.
   kPlatform = 19,             ///< Unsupported platform or invalid runtime page size.
   /// A system image no longer carries the identity (bias, program headers and
@@ -1401,6 +1484,7 @@ struct ImageSelector {
   const char* name = nullptr;
   uintptr_t load_bias = 0;
 };
+inline namespace v2 {
 struct NamedImage {
   ImageView image;
   detail::ResultText path;
@@ -1539,6 +1623,7 @@ class HookSession {
 /// Copy a validated plan and preallocate every report/group before any write.
 /// Failure never leaves a partial session or any installed hook.
 YUKIPLT_API Result<HookSession> prepare_session(const HookPlan& plan);
+}  // namespace v2
 
 /// Optional value precondition, checked after VMA validation and before page
 /// raises/original publication. A later external writer is still checked by CAS.
@@ -1560,6 +1645,7 @@ YUKIPLT_API HookResult hook_function_imports_ex(const ImageView&, const Function
 /// unchanged/alive. Pins exact source, type, version, hidden bit and table index.
 YUKIPLT_API FunctionImportSelector exact_function_selector(const FunctionImport&) noexcept;
 
+inline namespace v2 {
 struct FunctionHookTarget {
   ImageView image;
   FunctionHookRequestEx request;
@@ -1994,11 +2080,7 @@ class RuleSet {
   static BindingKey key_of(uint64_t rule_id, const ImageView& image) noexcept {
     return {rule_id, image.load_bias, image.phdr_table, image.phdr_count, image.instance_token};
   }
-#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
   detail::CheckedMap<BindingKey, size_t, BindingKeyHash> binding_index_;
-#else
-  std::unordered_map<BindingKey, size_t, BindingKeyHash> binding_index_;
-#endif
   uint64_t next_rule_id_ = 1;
 };
 
@@ -2019,16 +2101,10 @@ struct FunctionCandidate {
   /// plan/session to install; candidate generation never writes target memory.
   FunctionImportSelector selector() const noexcept { return exact_function_selector(selected); }
 };
-/// The candidate reference is borrowed for this invocation. The host may copy
-/// metadata and reenter library APIs; no linker/op lock is held. Return false
-/// to exclude, or an error to fail the whole expansion. The standalone SDK
-/// contains exceptions (bad_alloc -> OutOfMemory, others -> UnsupportedFormat).
-/// Embedded predicates must report errors through Result without throwing.
-#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
+/// The candidate reference is borrowed for this invocation. The host may retain
+/// its own copy of the metadata and reenter library APIs. Return false to exclude
+/// or an error to fail the expansion. Predicates must be noexcept.
 using CandidatePredicate = Result<bool> (*)(const FunctionCandidate&, void* context) noexcept;
-#else
-using CandidatePredicate = Result<bool> (*)(const FunctionCandidate&, void* context);
-#endif
 struct CandidateLimits {
   size_t text_bytes = size_t{8} * 1024 * 1024;
   size_t candidates = 4096;
@@ -2063,12 +2139,14 @@ struct CandidateSelection {
 YUKIPLT_API Result<detail::ResultRows<FunctionCandidate>> expand_function_candidates(
     const NamedImage* images, size_t count, const CandidateSelection& selection);
 /// Same result and callback error codes as expand_function_candidates. When
-/// non-null, diagnostic is written on every return; callback exceptions and
-/// invalid Result<bool> values have cause kHostCallback. Nested diagnosed calls
-/// from the predicate cannot leak their cause into this operation.
+/// non-null, diagnostic is written on every return. Invalid Result<bool> values
+/// have cause kHostCallback. Nested calls from the predicate cannot leak their
+/// cause into this operation.
 YUKIPLT_API Result<detail::ResultRows<FunctionCandidate>> expand_function_candidates_diagnosed(
     const NamedImage* images, size_t count, const CandidateSelection& selection,
     OperationDiagnostic* diagnostic);
+
+}  // namespace v2
 
 /// Stable original-address storage. Keep it and all replacement code/context
 /// alive until recovery AND caller-established quiescence. No implicit unhook,

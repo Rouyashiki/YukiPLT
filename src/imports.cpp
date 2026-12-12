@@ -16,7 +16,7 @@
 #include "elf.hpp"
 #include "yukiplt.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Import parsing must be compiled with -fno-exceptions"
 #endif
 

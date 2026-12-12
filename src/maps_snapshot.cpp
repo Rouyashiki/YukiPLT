@@ -3,7 +3,7 @@
 
 #include "maps_cache.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "The maps snapshot parser must be compiled with -fno-exceptions"
 #endif
 

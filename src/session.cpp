@@ -23,7 +23,7 @@
 
 #include "elf.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Embedded session storage must be compiled with -fno-exceptions"
 #endif
 
@@ -52,7 +52,7 @@ ImportSelector exact_selector(const VersionedImport& chosen) noexcept {
 }
 }  // namespace
 
-Result<detail::ResultRows<NamedImage>> find_images(const ImageSelector& selector) {
+Result<detail::ResultRows<NamedImage>> v2::find_images(const ImageSelector& selector) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -65,8 +65,7 @@ Result<detail::ResultRows<NamedImage>> find_images(const ImageSelector& selector
     uintptr_t main_phdr;
     Error error;
   };
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults)
-                                        -> Result<detail::ResultRows<NamedImage>> {
+  return detail::checked_call([&]() noexcept -> Result<detail::ResultRows<NamedImage>> {
     Context ctx{selector, {}, getauxval(AT_PHDR), {}};
     detail::iterate_system_phdr(
         [](dl_phdr_info* info, size_t, void* opaque) -> int {
@@ -90,7 +89,7 @@ Result<detail::ResultRows<NamedImage>> find_images(const ImageSelector& selector
             }
           }
           if (!match) return 0;
-          c.error = detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+          c.error = detail::checked_call([&]() noexcept -> Error {
             auto owned = detail::own_image(
                 {static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr, info->dlpi_phnum, 0},
                 path);
@@ -108,7 +107,7 @@ Result<detail::ResultRows<NamedImage>> find_images(const ImageSelector& selector
 #endif
 }
 
-Result<NamedImage> find_image_containing(const void* address) {
+Result<NamedImage> v2::find_image_containing(const void* address) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -131,7 +130,7 @@ Result<NamedImage> find_image_containing(const void* address) {
   detail::iterate_system_phdr(
       [](dl_phdr_info* info, size_t, void* opaque) -> int {
         auto& c = *static_cast<Context*>(opaque);
-        c.error = detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+        c.error = detail::checked_call([&]() noexcept -> Error {
           ImageView view{static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr, info->dlpi_phnum,
                          0};
           auto contains = detail::image_contains_address(view, c.address);
@@ -207,14 +206,23 @@ Error validate_image_selector(const ImageSelector& selector) noexcept {
 
 namespace yukiplt {
 
-Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t* failed_target) {
+Result<HookPlan> v2::build_hook_plan(const HookTarget* targets, size_t count,
+                                     size_t* failed_target) {
+  if (failed_target) *failed_target = ~size_t{0};
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
   if (Error e = detail::process_entry()) return e;
-  if (failed_target) *failed_target = ~size_t{0};
   if (targets == nullptr || count == 0) return Error::Make(ErrorCode::kInvalidArgument);
-  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Result<HookPlan> {
+  return detail::checked_call([&]() noexcept -> Result<HookPlan> {
+    auto fail_global = [&](Error e) noexcept -> Error {
+      if (failed_target) *failed_target = ~size_t{0};
+      return e;
+    };
+    auto fail_on_oom = [&](Error e) noexcept -> Error {
+      if (e.code == ErrorCode::kOutOfMemory && failed_target) *failed_target = ~size_t{0};
+      return e;
+    };
     OperationImages images;
     if (Error e = images.prepare(count, [&](size_t i) noexcept { return targets[i].image; }))
       return e;
@@ -239,7 +247,7 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
       if (images.enabled()) {
         if (target.out_original) {
           if (Error e = record_unique(outputs, reinterpret_cast<uintptr_t>(target.out_original)))
-            return e;
+            return fail_on_oom(e);
         }
         group_size = images.visit(i);
       } else {
@@ -252,10 +260,10 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
       if (group_size > kGroupLimit) return Error::Make(ErrorCode::kInvalidArgument);
       if (count == 1) {
         auto found = find_import(target.image, target.import);
-        if (!found) return found.error();
+        if (!found) return fail_on_oom(found.error());
         if (Error e = detail::append_row(plan.targets_, {target.image, std::move(found.value()),
                                                          target.replacement, target.out_original}))
-          return e;
+          return fail_global(e);
         continue;
       }
       size_t cached = images.enabled() ? images.group(i) : 0;
@@ -270,17 +278,17 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
           if (images.enabled() || same_image(target.image, targets[j].image))
             selectors[n++] = targets[j].import;
         auto selected = detail::inspect_selected_imports(target.image, selectors, n);
-        if (!selected) return selected.error();
+        if (!selected) return fail_on_oom(selected.error());
         if (Error e = detail::small_vec_error(
                 snapshots.try_push_back({target.image, std::move(selected.value()), 0})))
-          return e;
+          return fail_global(e);
       }
       auto& entry = snapshots[cached];
       auto& selected = entry.selected[entry.consumed++];
-      if (!selected) return selected.error();
+      if (!selected) return fail_on_oom(selected.error());
       auto& found = selected.value();
       if (images.enabled()) {
-        if (Error e = record_unique(slots, found.import.slot_address)) return e;
+        if (Error e = record_unique(slots, found.import.slot_address)) return fail_on_oom(e);
       } else {
         for (const auto& previous : plan.targets_)
           if (previous.selected.import.slot_address == found.import.slot_address)
@@ -288,7 +296,7 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
       }
       if (Error e = detail::append_row(plan.targets_, {target.image, std::move(found),
                                                        target.replacement, target.out_original}))
-        return e;
+        return fail_global(e);
     }
     for (size_t i = 0; i < plan.targets_.size(); ++i) {
       const auto output = reinterpret_cast<uintptr_t>(plan.targets_[i].out_original);
@@ -302,6 +310,7 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
         return Error::Make(ErrorCode::kInvalidArgument);
       }
     }
+    if (failed_target) *failed_target = ~size_t{0};
     if (Error e = detail::reserve_rows(plan.paths_, plan.targets_.size())) return e;
     for (size_t i = 0; i < plan.targets_.size(); ++i) {
       size_t previous = images.enabled() ? images.first(i) : 0;
@@ -309,20 +318,20 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
         while (previous < i && !same_image(plan.targets_[previous].image, plan.targets_[i].image))
           ++previous;
       if (previous < i) {
-        if (Error e = detail::append_row(plan.paths_, {})) return e;
+        if (Error e = detail::append_row(plan.paths_, {})) return fail_global(e);
         continue;
       }
       if (failed_target) *failed_target = i;
       auto path = detail::system_image_path(plan.targets_[i].image);
-      if (!path) return path.error();
-      if (Error e = detail::append_row(plan.paths_, std::move(path.value()))) return e;
+      if (!path) return fail_on_oom(path.error());
+      if (Error e = detail::append_row(plan.paths_, std::move(path.value()))) return fail_global(e);
     }
     if (failed_target) *failed_target = ~size_t{0};
     return plan;
   });
 }
 
-Result<HookSession> prepare_session(const HookPlan& plan) {
+Result<HookSession> v2::prepare_session(const HookPlan& plan) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -478,16 +487,23 @@ FunctionImportSelector exact_function_selector(const FunctionImport& chosen) noe
   result.types = detail::function_type_bit(chosen.relocation_type);
   return result;
 }
-Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targets, size_t count,
-                                                  size_t* failed_target) {
+Result<FunctionHookPlan> v2::build_function_hook_plan(const FunctionHookTarget* targets,
+                                                      size_t count, size_t* failed_target) {
+  if (failed_target) *failed_target = ~size_t{0};
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
   if (Error e = detail::process_entry()) return e;
-  if (failed_target) *failed_target = ~size_t{0};
   if (!targets || count == 0) return Error::Make(ErrorCode::kInvalidArgument);
-  return detail::contain_sdk_errors([&]() noexcept(
-                                        detail::kCheckedResults) -> Result<FunctionHookPlan> {
+  return detail::checked_call([&]() noexcept -> Result<FunctionHookPlan> {
+    auto fail_global = [&](Error e) noexcept -> Error {
+      if (failed_target) *failed_target = ~size_t{0};
+      return e;
+    };
+    auto fail_on_oom = [&](Error e) noexcept -> Error {
+      if (e.code == ErrorCode::kOutOfMemory && failed_target) *failed_target = ~size_t{0};
+      return e;
+    };
     struct Cached {
       ImageView image;
       detail::FunctionScanSources sources;
@@ -514,7 +530,7 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
       if (images.enabled()) {
         if (request.out_original) {
           if (Error e = record_unique(outputs, reinterpret_cast<uintptr_t>(request.out_original)))
-            return e;
+            return fail_on_oom(e);
         }
       } else {
         for (size_t j = 0; j < i; ++j)
@@ -528,7 +544,7 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
       if (group == cache.size()) {
         if (Error e = detail::small_vec_error(
                 cache.try_push_back({targets[i].image, {}, 0, false, {}, 0})))
-          return e;
+          return fail_global(e);
       }
       if (++cache[group].count > kGroupLimit) return Error::Make(ErrorCode::kInvalidArgument);
       cache[group].sources.include(request.target);
@@ -549,15 +565,15 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
             selectors[n++] = targets[j].request.target;
         auto selected =
             detail::inspect_selected_functions(cached.image, cached.sources, selectors, n);
-        if (!selected) return selected.error();
+        if (!selected) return fail_on_oom(selected.error());
         cached.selected = std::move(selected.value());
         cached.loaded = true;
       }
       auto& selected = cached.selected[cached.consumed++];
-      if (!selected) return selected.error();
+      if (!selected) return fail_on_oom(selected.error());
       auto& found = selected.value();
       if (images.enabled()) {
-        if (Error e = record_unique(slots, found.base.import.slot_address)) return e;
+        if (Error e = record_unique(slots, found.base.import.slot_address)) return fail_on_oom(e);
       } else {
         for (const auto& prior : plan.targets_)
           if (prior.selected.base.import.slot_address == found.base.import.slot_address)
@@ -567,7 +583,7 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
               plan.targets_,
               {target.image, std::move(found), request.replacement, request.out_original,
                request.require_current, request.expected_current}))
-        return e;
+        return fail_global(e);
     }
     for (size_t i = 0; i < plan.targets_.size(); ++i) {
       const auto output = reinterpret_cast<uintptr_t>(plan.targets_[i].out_original);
@@ -581,6 +597,7 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
         return Error::Make(ErrorCode::kInvalidArgument);
       }
     }
+    if (failed_target) *failed_target = ~size_t{0};
     if (Error e = detail::reserve_rows(plan.paths_, plan.targets_.size())) return e;
     for (size_t i = 0; i < plan.targets_.size(); ++i) {
       size_t previous = images.enabled() ? images.first(i) : 0;
@@ -588,19 +605,19 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
         while (previous < i && !same_image(plan.targets_[previous].image, plan.targets_[i].image))
           ++previous;
       if (previous < i) {
-        if (Error e = detail::append_row(plan.paths_, {})) return e;
+        if (Error e = detail::append_row(plan.paths_, {})) return fail_global(e);
         continue;
       }
       if (failed_target) *failed_target = i;
       auto path = detail::system_image_path(plan.targets_[i].image);
-      if (!path) return path.error();
-      if (Error e = detail::append_row(plan.paths_, std::move(path.value()))) return e;
+      if (!path) return fail_on_oom(path.error());
+      if (Error e = detail::append_row(plan.paths_, std::move(path.value()))) return fail_global(e);
     }
     if (failed_target) *failed_target = ~size_t{0};
     return plan;
   });
 }
-Result<FunctionHookSession> prepare_function_session(const FunctionHookPlan& plan) {
+Result<FunctionHookSession> v2::prepare_function_session(const FunctionHookPlan& plan) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -754,60 +771,70 @@ namespace yukiplt {
 SessionSummary HookSession::unhook_cached(MapsCache& cache, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return unhook_cached(cache);
 }
 SessionSummary HookSession::install_cached(MapsCache& cache, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return install_cached(cache);
 }
 SessionSummary HookSession::abandon(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return abandon();
 }
 SessionSummary HookSession::unhook(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return unhook();
 }
 SessionSummary HookSession::install(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return install();
 }
 SessionSummary FunctionHookSession::unhook_cached(MapsCache& cache, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return unhook_cached(cache);
 }
 SessionSummary FunctionHookSession::install_cached(MapsCache& cache, Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return install_cached(cache);
 }
 SessionSummary FunctionHookSession::abandon(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return abandon();
 }
 SessionSummary FunctionHookSession::unhook(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return unhook();
 }
 SessionSummary FunctionHookSession::install(Error& admission_error) {
   detail::OperationGuard admission;
   admission_error = admission.error();
+  if (!admission_error) admission_error = detail::process_entry();
   if (admission_error) return {0, 0, 1, 0};
   return install();
 }

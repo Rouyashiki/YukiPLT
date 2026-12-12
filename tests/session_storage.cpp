@@ -16,7 +16,6 @@
 namespace {
 struct Allocations {
   size_t fail_checked = 0;
-  size_t fail_ordinary = 0;
   size_t checked = 0;
   size_t ordinary = 0;
 };
@@ -31,14 +30,9 @@ thread_local size_t live = 0;
 }  // namespace
 
 void* operator new(size_t size) {
-  if (++calls.ordinary != calls.fail_ordinary) {
-    if (void* p = allocate(size)) return p;
-  }
-#if defined(__cpp_exceptions)
-  throw std::bad_alloc();
-#else
+  ++calls.ordinary;
+  if (void* p = allocate(size)) return p;
   std::abort();
-#endif
 }
 void* operator new(size_t size, const std::nothrow_t&) noexcept {
   return ++calls.checked == calls.fail_checked ? nullptr : allocate(size);
@@ -193,11 +187,8 @@ Rows<Target> exercise(size_t count) {
   calls = {};
   assert(copy(plan).ok());
   const auto total = calls;
-  if constexpr (kCheckedResults)
-    assert(total.checked && !total.ordinary);
-  else
-    assert(total.ordinary);
-  for (size_t n = 1; n <= total.checked + total.ordinary; ++n) {
+  assert(total.checked && !total.ordinary);
+  for (size_t n = 1; n <= total.checked; ++n) {
     calls = {};
     assert(copy(previous).ok());
     const auto* targets = out.targets.data();
@@ -207,13 +198,9 @@ Rows<Target> exercise(size_t count) {
     const auto* indices = images[0].target_indices.data();
     const auto* name = paths[0].data();
     const auto baseline = live;
-    calls = n <= total.checked ? Allocations{n, 0} : Allocations{0, n - total.checked};
+    calls = {n};
     assert(copy(plan).code == ErrorCode::kOutOfMemory);
-    if (calls.fail_checked)
-      assert(calls.checked == calls.fail_checked);
-    else
-      assert(calls.ordinary == calls.fail_ordinary);
-    if constexpr (kCheckedResults) assert(!calls.ordinary);
+    assert(calls.checked == n && !calls.ordinary);
     assert(live == baseline && targets == out.targets.data() && images == out.images.data() &&
            paths == out.paths.data());
     check_rows(out, 1);
@@ -221,7 +208,7 @@ Rows<Target> exercise(size_t count) {
     assert(indices == images[0].target_indices.data() && name == paths[0].data());
     calls = {};
     assert(copy(plan).ok());
-    assert(calls.checked == total.checked && calls.ordinary == total.ordinary);
+    assert(calls.checked == total.checked && !calls.ordinary);
     check_rows(out, count);
   }
   for (size_t i = 0; i < count; ++i) {

@@ -21,7 +21,7 @@ class alignas(std::string) OwnedText final {
   static constexpr std::size_t kInlineBytes = sizeof(std::string) - sizeof(std::size_t);
   static_assert(kInlineBytes >= sizeof(char*));
   union Storage {
-    char small[kInlineBytes]{};
+    char inline_bytes[kInlineBytes]{};
     char* heap;
   };
 
@@ -40,12 +40,12 @@ class alignas(std::string) OwnedText final {
   ~OwnedText() { release(); }
 
   [[nodiscard]] static constexpr std::size_t max_size() noexcept {
-    return std::numeric_limits<std::ptrdiff_t>::max() - 1;
+    return (std::numeric_limits<std::ptrdiff_t>::max)() - 1;
   }
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
   [[nodiscard]] const char* data() const noexcept {
-    return size_ < kInlineBytes ? storage_.small : storage_.heap;
+    return size_ < kInlineBytes ? storage_.inline_bytes : storage_.heap;
   }
   [[nodiscard]] const char* c_str() const noexcept { return data(); }
   [[nodiscard]] std::string_view view() const noexcept { return {data(), size_}; }
@@ -65,7 +65,7 @@ class alignas(std::string) OwnedText final {
     // The input may refer to the old storage, including its trailing NUL.
     Storage next{};
     if (n < kInlineBytes) {
-      if (n) std::memcpy(next.small, text.data(), n);
+      if (n) std::memcpy(next.inline_bytes, text.data(), n);
     } else {
       auto* p = static_cast<char*>(::operator new(n + 1, std::nothrow));
       if (!p) return SmallVecStatus::kOutOfMemory;

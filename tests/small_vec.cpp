@@ -106,10 +106,8 @@ static_assert(
 static_assert(kSupports<CheckedSmallVec<Value>, CopyFrom> &&
               kSupports<CheckedSmallVec<Value>, CopyElement> &&
               kSupports<CheckedSmallVec<Value>, Append>);
-#if defined(__cpp_exceptions)
-static_assert(kSupports<SmallVec<Selective>, Reserve> &&
-              kSupports<SmallVec<Selective>, EmplaceNull>);
-#endif
+static_assert(!kSupports<SmallVec<Selective>, Reserve> &&
+              !kSupports<SmallVec<Selective>, EmplaceNull>);
 
 void exercise_checked_construction() {
   Checked v;
@@ -362,6 +360,8 @@ void exercise_member_alias() {
     CopyRelocated(const CopyRelocated&) noexcept = default;
     CopyRelocated(CopyRelocated&& other) noexcept(false) : Value(std::move(other)) {}
   };
+  static_assert(!std::is_nothrow_move_constructible_v<CopyRelocated>);
+  static_assert(std::is_nothrow_copy_constructible_v<CopyRelocated>);
   SmallVec<CopyRelocated, 1> v;
   assert(v.try_emplace_back(31) == Status::kOk);
   fail_after = 0;
@@ -374,6 +374,19 @@ void exercise_member_alias() {
   assert(v.try_reserve(3) == Status::kOk);
   assert(v.try_emplace_back(std::move(v[1].x)) == Status::kOk);
   assert(v[1].x == -1 && v[2].x == 31);
+
+  auto* before = v.data();
+  fail_after = 0;
+  assert(v.try_append(before + 1, 2) == Status::kOutOfMemory);
+  assert(v.data() == before && v.size() == 3 && v[2].x == 31);
+  assert(v.try_append(before + 1, 2) == Status::kOk);
+  assert(v.size() == 5 && v[3].x == -1 && v[4].x == 31);
+
+  // A potentially throwing move must fall back to the nonthrowing copy.
+  assert(v.try_push_back(std::move(v[4])) == Status::kOk);
+  assert(v[4].x == 31 && v[5].x == 31);
+  assert(v.try_push_back(std::move(v[5])) == Status::kOk);
+  assert(v[5].x == 31 && v[6].x == 31);
 }
 
 template <template <typename, std::size_t> class Vec>
@@ -469,145 +482,6 @@ void exercise_bounds() {
   assert(zero.try_push_back(zero[0]) == Status::kOk && zero[1] == 3);
 }
 
-#if defined(__cpp_exceptions)
-struct Failure {};
-
-template <bool MoveNoexcept>
-struct Throwing : Value {
-  static inline int copies = -1;
-  using Value::Value;
-  Throwing(const Throwing& other) : Value(other) {
-    if (copies >= 0 && copies-- == 0) throw Failure{};
-  }
-  Throwing(Throwing&& other) noexcept(MoveNoexcept) : Value(std::move(other)) {
-    if constexpr (!MoveNoexcept) {
-      if (copies >= 0 && copies-- == 0) throw Failure{};
-    }
-  }
-};
-
-template <typename Fn>
-void expect_failure(Fn fn) {
-  const int before = Value::live;
-  try {
-    fn();
-    assert(false);
-  } catch (const Failure&) {
-    assert(Value::live == before);
-  }
-}
-
-template <bool MoveNoexcept>
-void exercise_append_exceptions() {
-  using Item = Throwing<MoveNoexcept>;
-  SmallVec<Item, 2> values;
-  values.emplace_back(1);
-  values.emplace_back(2);
-  auto* before = values.data();
-  // A throwing move requires copying the prefix as well as the new range.
-  for (int step = 0; step < (MoveNoexcept ? 2 : 4); ++step) {
-    Item::copies = step;
-    expect_failure([&] { (void)values.try_append(before, 2); });
-    assert(values.data() == before && values.size() == 2 && values.capacity() == 2);
-    assert(values[0].x == 1 && values[1].x == 2);
-  }
-  assert(values.try_append(before, 2) == Status::kOk);
-  assert(values.try_reserve(6) == Status::kOk);
-  before = values.data();
-  Item::copies = 1;
-  expect_failure([&] { (void)values.try_append(before + 1, 2); });
-  assert(values.data() == before && values.size() == 4 && values.capacity() == 6);
-  assert(values.try_append(before + 1, 2) == Status::kOk);
-  assert(values.size() == 6 && values[4].x == 2 && values[5].x == 1);
-}
-
-void exercise_exceptions() {
-  struct ThrowingMove : Value {
-    using Value::Value;
-    ThrowingMove(const ThrowingMove&) noexcept = default;
-    ThrowingMove(ThrowingMove&& other) : Value(std::move(other)) { throw Failure{}; }
-  };
-  SmallVec<ThrowingMove, 1> alias;
-  alias.emplace_back(7);
-  expect_failure([&] { alias.push_back(std::move(alias[0])); });
-  assert(alias.size() == 1 && alias.capacity() == 1 && alias[0].x == 7);
-  alias.reserve(2);
-  auto* storage = alias.data();
-  expect_failure([&] { alias.push_back(std::move(alias[0])); });
-  // In-place construction can consume the argument before throwing.
-  assert(alias.data() == storage && alias.size() == 1);
-
-  using Fragile = Throwing<false>;
-  SmallVec<Fragile, 2> src;
-  src.emplace_back(1);
-  src.emplace_back(2);
-  SmallVec<Fragile, 2> dst;
-  dst.emplace_back(5);
-  auto* before = src.data();
-  for (int step = 0; step <= 2; ++step) {
-    Fragile::copies = step;
-    expect_failure([&] { src.push_back(std::move(src[0])); });
-    assert(src.data() == before && src.size() == 2 && src[0].x == 1 && src[1].x == 2);
-  }
-  Fragile::copies = 1;
-  expect_failure([&] { src.reserve(10); });
-  assert(src.data() == before && src.size() == 2);
-  Fragile::copies = 1;
-  expect_failure([&] { auto copy = src; });
-  Fragile::copies = 1;
-  expect_failure([&] { auto moved = std::move(src); });
-  assert(src.data() == before && src.size() == 2 && src[0].x == 1 && src[1].x == 2);
-  Fragile::copies = 1;
-  expect_failure([&] { dst = src; });
-  assert(dst.size() == 1 && dst[0].x == 5);
-  Fragile::copies = 1;
-  expect_failure([&] { dst = std::move(src); });
-  assert(dst[0].x == 5 && src[0].x == 1);
-
-  SmallVec<Fragile, 2> staged;
-  staged.emplace_back(4);
-  auto* inline_data = staged.data();
-  staged = dst;
-  assert(staged.capacity() >= 2 && staged.size() == 1 && staged[0].x == 5);
-  auto* heap_data = staged.data();
-  assert(heap_data != inline_data);
-  Fragile::copies = 1;
-  expect_failure([&] { staged = src; });
-  assert(staged.data() == heap_data && staged.size() == 1 && staged[0].x == 5);
-  staged = src;
-  assert(staged.data() == inline_data && staged.size() == 2 && staged[1].x == 2);
-
-  src.push_back(std::move(src[0]));
-  assert(src[0].x == -1 && src[2].x == 1);
-  fail_after = 0;
-  try {
-    dst = src;
-    assert(false);
-  } catch (const std::bad_alloc&) {
-    assert(dst.size() == 1 && dst[0].x == 5);
-  }
-  try {
-    dst.reserve(dst.max_size() + 1);
-    assert(false);
-  } catch (const std::length_error&) {
-    assert(dst.capacity() == 2);
-  }
-
-  using Movable = Throwing<true>;
-  SmallVec<Movable, 1> from;
-  SmallVec<Movable, 1> to;
-  from.emplace_back(11);
-  to.emplace_back(9);
-  Movable::copies = 0;
-  expect_failure([&] { to = from; });
-  assert(to[0].x == 9);
-  Movable::copies = 0;
-  expect_failure([&] { from.push_back(from[0]); });
-  assert(from[0].x == 11 && from.size() == 1);
-  to = from;
-  assert(to[0].x == 11);
-}
-#endif
 }  // namespace
 
 int main() {
@@ -637,10 +511,5 @@ int main() {
   exercise_append<SmallVec>();
   exercise_lifetimes<SmallVec>();
   exercise_bounds<SmallVec>();
-#if defined(__cpp_exceptions)
-  exercise_append_exceptions<true>();
-  exercise_append_exceptions<false>();
-  exercise_exceptions();
-#endif
   assert(Value::live == 0);
 }

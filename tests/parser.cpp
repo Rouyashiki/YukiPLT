@@ -1051,7 +1051,8 @@ TEST_F(FuncInstallFixture, GlobDatTypeRejectedAndAbsoluteFunctionPointerSkipped)
             ErrorCode::kUnsupportedFormat);
   EXPECT_EQ(failed, 0u);
 
-  NamedImage named{view(), "custom.so"};
+  NamedImage named{view(), {}};
+  ASSERT_EQ(named.path.try_assign("custom.so"), detail::SmallVecStatus::kOk);
   CandidateSelection csel;
   csel.sources = kAll;
   csel.types = kTypeGlobDat;
@@ -1519,8 +1520,10 @@ TEST(Versions, BatchOwnsRepeatedResultsAndReturnsTheFirstInvalidRequest) {
   ASSERT_TRUE(result);
   EXPECT_EQ(failed, SIZE_MAX);
   ASSERT_EQ(result.value().imports.size(), requests.size());
-  result.value().imports.front().version.name.clear();
-  EXPECT_EQ(result.value().imports.back().version.name, "VERSION_1");
+  auto& rows = result.value().imports;
+  rows[0].version.name = {};
+  EXPECT_TRUE(rows[0].version.name.empty());
+  EXPECT_EQ(rows[rows.size() - 1].version.name, "VERSION_1");
 
   const auto v = fixture.view();
   const yukiplt_c_image c_image{v.load_bias, v.phdr_table, v.phdr_count, v.instance_token};

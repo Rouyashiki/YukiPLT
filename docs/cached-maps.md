@@ -116,8 +116,8 @@ including Session/RuleSet report updates, C object leases and result copies.
 Already-admitted synchronous nesting borrows its thread's stack-owned lease.
 New calls return `ForkInProgress` during preparation. The admission token uses a
 pthread key with a null destructor. Enabling creates the key, and successful
-stopping closes admission, excludes token readers and deletes it. Allocation and
-exception failures are reported at ordinary API boundaries.
+stopping closes admission, excludes token readers and deletes it. Allocation
+failures are reported at ordinary API boundaries.
 
 Parent completion opens admission even when fork fails and preserves errno.
 A successful child inherits independent ownership of handles, object tokens,
@@ -152,9 +152,10 @@ quiescence before unloading the owning load group.
 Select `YUKIPLT_C_FORK_HOST_DISPATCHER` for an anonymous unloadable payload. The
 resident host supplies `subscribe(context, callbacks, token)` and
 `unsubscribe_and_drain(context, token)`. It copies the callback table on successful
-subscription and returns a unique generation-bearing token. Error returns are
-errno values. A failing or throwing subscription leaves no registration, and a
-failing or throwing removal retains the registration and its token.
+subscription and returns a unique generation-bearing token. Both callbacks
+must return zero on success or an errno value on failure without throwing.
+A failed subscription leaves no registration. A failed removal retains the
+registration and its token.
 
 Each fork uses one fixed subscription set. Run prepare in reverse subscription
 order and parent/child completion in forward order, with exactly one completion

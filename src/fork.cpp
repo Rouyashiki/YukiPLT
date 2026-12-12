@@ -7,11 +7,11 @@
 
 #include "checked_lock.hpp"
 #include "common.hpp"
+#include "dispatcher.hpp"
 #include "maps_cache.hpp"
 #include "registry_access.hpp"
-#include "sdk_compat.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "Fork coordination must be compiled with -fno-exceptions"
 #endif
 
@@ -36,6 +36,7 @@ std::atomic<bool> configuring{false}, tokens_enabled{false};
 std::atomic<unsigned> token_readers{0};
 #if defined(__linux__)
 pthread_key_t token_key;
+bool native_registered = false;
 #endif
 OperationGuard* thread_token() noexcept {
   if (!tokens_enabled.load()) return nullptr;
@@ -54,7 +55,6 @@ OperationGuard* operations = nullptr;
 ForkConfig configuration{};
 uint64_t subscription = 0;
 unsigned in_flight_forks = 0;
-bool native_registered = false;
 std::atomic<unsigned> cycle_backend{0};
 std::atomic<bool> rejected_before_cycle{false};
 std::atomic<bool> cycle_ready{false};

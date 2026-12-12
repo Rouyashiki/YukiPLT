@@ -125,6 +125,23 @@ int main() {
   auto call = reinterpret_cast<Function>(dlsym(library, "call_import"));
   auto image = image_from_soname("libhook_target.so");
   if (!call || !image || call(1) != 11) return 42;
+  {
+    static_assert(YUKIPLT_CPP_STORAGE_ABI_VERSION == 2);
+    v2::HookTarget target{image.value(),
+                          {"sample_add"},
+                          reinterpret_cast<void*>(parent_replacement),
+                          parent_original.output_address()};
+    auto plan = v2::build_hook_plan(&target, 1);
+    if (!plan) return 63;
+    auto prepared = v2::prepare_session(plan.value());
+    if (!prepared) return 64;
+    const HookSession& session = prepared.value();
+    const ResultRows<SessionTargetResult>& rows = session.targets();
+    if (rows.size() != 1 || rows.try_at(0) != rows.data() || rows.try_at(1) ||
+        session.images().size() != 1 || !session.images().try_at(0) ||
+        session.images().try_at(SIZE_MAX))
+      return 65;
+  }
 #if YUKIPLT_HAS_RISCV64_FUNCTION_ADDRESS
   if (!check_function_addresses(library, call)) return 62;
 #endif

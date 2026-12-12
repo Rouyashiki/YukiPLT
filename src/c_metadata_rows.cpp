@@ -8,7 +8,7 @@
 #include "c_api.hpp"
 #include "c_binding_rows.hpp"
 
-#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#if defined(__cpp_exceptions)
 #error "C metadata storage must be compiled with -fno-exceptions"
 #endif
 
@@ -59,7 +59,6 @@ Error publish_rows(T&& rows, H* out) noexcept {
 // A borrowed view is only used while the caller holds a strong lease.
 template <typename T>
 struct RowView {
-  explicit RowView(const std::vector<T>& rows) noexcept : first(rows.data()), count(rows.size()) {}
   explicit RowView(const detail::CheckedSmallVec<T, 0>& rows) noexcept
       : first(rows.data()), count(rows.size()) {}
   explicit RowView(const T& row) noexcept : first(&row), count(1) {}

@@ -4,8 +4,7 @@
 #ifndef YUKIPLT_REGISTRY_ACCESS_HPP_
 #define YUKIPLT_REGISTRY_ACCESS_HPP_
 
-#include <mutex>
-
+#include "checked_lock.hpp"
 #include "yukiplt.hpp"
 
 namespace yukiplt {
@@ -25,7 +24,7 @@ Error unhook_for_c(const AdmittedOperation&, MapsCache*, HookHandle&, SlotReport
                    OperationDiagnostic*);
 
 // Keep the registry's private containers out of mixed-mode callers.
-std::mutex& op_mutex() noexcept;
+CheckedMutex& op_mutex() noexcept;
 bool registry_ready() noexcept;
 // The caller holds op_mutex for the duration of the trim.
 Error trim_registry_storage() noexcept;

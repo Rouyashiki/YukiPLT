@@ -4,7 +4,15 @@
 #ifndef YUKIPLT_CHECKED_LOCK_HPP_
 #define YUKIPLT_CHECKED_LOCK_HPP_
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
 #endif
 
@@ -16,16 +24,27 @@
 namespace yukiplt::detail {
 
 #if defined(_WIN32)
-// The Windows static SDK uses an exception-enabled adapter. MSVC's STL does
-// not expose a native mutex handle to exception-free translation units.
-[[nodiscard]] Error lock_windows_mutex(std::mutex& mutex) noexcept;
+// Windows SRW locks are initialized in place and never copied.
+class CheckedMutex final {
+ public:
+  CheckedMutex() noexcept = default;
+  CheckedMutex(const CheckedMutex&) = delete;
+  CheckedMutex& operator=(const CheckedMutex&) = delete;
+
+  SRWLOCK* native_handle() noexcept { return &lock_; }
+
+ private:
+  SRWLOCK lock_ = SRWLOCK_INIT;
+};
+#else
+using CheckedMutex = std::mutex;
 #endif
 
 class [[nodiscard]] CheckedLock final {
  public:
-  explicit CheckedLock(std::mutex& mutex) noexcept
+  explicit CheckedLock(CheckedMutex& mutex) noexcept
       : error_(acquire(mutex, false)), mutex_(error_ ? nullptr : &mutex) {}
-  CheckedLock(std::mutex& mutex, std::try_to_lock_t) noexcept
+  CheckedLock(CheckedMutex& mutex, std::try_to_lock_t) noexcept
       : error_(acquire(mutex, true)), mutex_(error_ ? nullptr : &mutex) {}
   CheckedLock(const CheckedLock&) = delete;
   CheckedLock& operator=(const CheckedLock&) = delete;
@@ -35,7 +54,7 @@ class [[nodiscard]] CheckedLock final {
   void unlock() noexcept {
     if (!mutex_) return;
 #if defined(_WIN32)
-    mutex_->unlock();
+    ::ReleaseSRWLockExclusive(mutex_->native_handle());
 #else
     (void)::pthread_mutex_unlock(mutex_->native_handle());
 #endif
@@ -45,10 +64,13 @@ class [[nodiscard]] CheckedLock final {
   [[nodiscard]] Error error() const noexcept { return error_; }
 
  private:
-  static Error acquire(std::mutex& mutex, bool try_only) noexcept {
+  static Error acquire(CheckedMutex& mutex, bool try_only) noexcept {
 #if defined(_WIN32)
-    if (!try_only) return lock_windows_mutex(mutex);
-    const int rc = mutex.try_lock() ? 0 : EBUSY;
+    if (!try_only) {
+      ::AcquireSRWLockExclusive(mutex.native_handle());
+      return Error::Ok();
+    }
+    const int rc = ::TryAcquireSRWLockExclusive(mutex.native_handle()) ? 0 : EBUSY;
 #else
     const int rc = try_only ? ::pthread_mutex_trylock(mutex.native_handle())
                             : ::pthread_mutex_lock(mutex.native_handle());
@@ -57,7 +79,7 @@ class [[nodiscard]] CheckedLock final {
   }
 
   const Error error_;
-  std::mutex* mutex_;
+  CheckedMutex* mutex_;
 };
 
 }  // namespace yukiplt::detail

@@ -6,12 +6,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
-#if !defined(YUKIPLT_EMBEDDED) || !YUKIPLT_EMBEDDED
-#include <new>
-#include <stdexcept>
-#endif
 
-#include "sdk_compat.hpp"
+#include "dispatcher.hpp"
 
 namespace {
 using yukiplt::Error;
@@ -21,16 +17,8 @@ using yukiplt::detail::subscribe_dispatcher;
 using yukiplt::detail::unsubscribe_dispatcher;
 using Callbacks = yukiplt_c_fork_callbacks;
 
-#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
 #if defined(__cpp_exceptions)
-#error "Compile the embedded dispatcher test without exceptions"
-#endif
-constexpr bool kEmbedded = true;
-#else
-#if !defined(__cpp_exceptions)
-#error "Compile the standalone dispatcher test with exceptions"
-#endif
-constexpr bool kEmbedded = false;
+#error "Compile the dispatcher test without exceptions"
 #endif
 
 static_assert(std::is_same_v<ForkConfig, yukiplt_c_fork_config>);
@@ -47,7 +35,7 @@ static_assert(std::is_same_v<decltype(&unsubscribe_dispatcher),
                              Error (*)(const ForkConfig&, uint64_t) noexcept>);
 
 constexpr uint64_t kToken = 0xfedcba9876543210ULL;
-using Reply = int (*)() noexcept(kEmbedded);
+using Reply = int (*)() noexcept;
 struct Host {
   Reply reply;
   Callbacks copied{};
@@ -59,8 +47,7 @@ extern "C" void unexpected_prepare(void*) noexcept { std::abort(); }
 extern "C" void unexpected_parent(void*) noexcept { std::abort(); }
 extern "C" void unexpected_child(void*) noexcept { std::abort(); }
 
-extern "C" int fake_subscribe(void* context, const Callbacks* callbacks,
-                              uint64_t* token) noexcept(kEmbedded) {
+extern "C" int fake_subscribe(void* context, const Callbacks* callbacks, uint64_t* token) noexcept {
   assert(context && callbacks && token && context != callbacks->context);
   auto& host = *static_cast<Host*>(context);
   assert(!host.active);
@@ -71,7 +58,7 @@ extern "C" int fake_subscribe(void* context, const Callbacks* callbacks,
   return 0;
 }
 
-extern "C" int fake_unsubscribe(void* context, uint64_t token) noexcept(kEmbedded) {
+extern "C" int fake_unsubscribe(void* context, uint64_t token) noexcept {
   assert(context && token == kToken);
   auto& host = *static_cast<Host*>(context);
   assert(host.active);
@@ -116,9 +103,4 @@ void check(Reply reply, ErrorCode expected, int sys_errno = 0) {
 int main() {
   check(success, ErrorCode::kSuccess);
   check([]() noexcept { return ENOMEM; }, ErrorCode::kInvalidArgument, ENOMEM);
-#if !defined(YUKIPLT_EMBEDDED) || !YUKIPLT_EMBEDDED
-  check([]() -> int { throw std::bad_alloc(); }, ErrorCode::kOutOfMemory);
-  check([]() -> int { throw std::length_error("length"); }, ErrorCode::kIntegerOverflow);
-  check([]() -> int { throw std::runtime_error("host"); }, ErrorCode::kUnsupportedFormat);
-#endif
 }

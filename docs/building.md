@@ -97,37 +97,30 @@ its `lib/cmake/YukiPLT` directory. The target advertises C++17 for C++ callers. 
 when linking the static archive, enable the C++ toolchain and set the final
 target's `LINKER_LANGUAGE` to `CXX`.
 
-For source embedding, include `cmake/YukiPLTSources.cmake` in the directory
-that creates the target and use its `YUKIPLT_SOURCES` list. The manifest sets
-`-fno-exceptions` for `elf.cpp`, `memory.cpp`, `registry.cpp`, `maps_snapshot.cpp`,
-`maps_cache.cpp`, `fork.cpp`, `imports.cpp`, `c_store.cpp` and `c_metadata_rows.cpp`.
-The C handle table and immutable result storage use checked allocation in both
-build modes. The ELF import parser uses borrowed text and checked scratch storage.
+### Exceptions and result ownership
 
-The private embedded build applies `-fno-exceptions` to every implementation
-file and checks the compiler mode at compile time. It owns metadata, sessions
-and rule reports in move-only storage. Allocation and capacity errors are
-returned before publishing the affected rows. The standalone SDK keeps its
-public standard-library types and contains exceptions at the result and
-callback boundaries. If a parent directory includes the manifest, call
-`yukiplt_configure_parsers()` in the target directory to apply its source
-properties there.
-Compile implementation sources as C++17 without language
-extensions, with PIC, `YUKIPLT_STATIC=1`, hidden default/inline visibility and
-the public include directory. Define `YUKIPLT_STATIC` in caller translation
-units too. Supply the same runtime and system dependencies as the library
-target. Do not also link a second copy of the archive into that host.
+Static, shared and embedded builds compile every YukiPLT implementation file
+with `-fno-exceptions`. Host sources keep their own exception settings.
+`YUKIPLT_EMBEDDED=ON` requires a static POSIX build.
 
-The default SDK retains the public C++ shared owner and contains exceptions
-from dispatcher callbacks in `sdk_compat.cpp`. For a private Linux or Android static
-build, `YUKIPLT_EMBEDDED=ON` selects checked ownership and omits this file.
-Both dispatcher callbacks and candidate predicates must return errors
-without throwing in this build. C++ predicates must be declared `noexcept`.
-The CMake target propagates `YUKIPLT_EMBEDDED=1` to every consumer. When
-embedding sources directly, set the CMake option before including the
-manifest and propagate the same definition to the target and its callers.
-Keep all translation units using the C++ header in the same mode, including
-those that only move or destroy a cache or a metadata result.
+All builds use the same checked C++ API. Owned text and rows are move-only.
+The SDK reports allocation and capacity errors through `Error` or `Result`.
+C++ candidate predicates must be `noexcept`. Dispatcher callbacks must return
+zero or an errno value without throwing. Install the entire include tree,
+including `yukiplt/detail/`. The C ABI remains at version 1.
+
+### Source embedding
+
+Include `cmake/YukiPLTSources.cmake` in the directory that creates the target
+and use `YUKIPLT_SOURCES`. Call `yukiplt_configure_target(my_target)` after
+creating the target in its own directory. The helper applies
+`-fno-exceptions` only to the YukiPLT sources in that target.
+
+Compile sources as C++17 without language extensions, with PIC,
+`YUKIPLT_STATIC=1`, hidden default/inline visibility and the public include
+directory. Define `YUKIPLT_STATIC` in caller translation units too. Supply
+the same runtime and system dependencies as the library target. Link only
+one copy into the host.
 
 Static hosts must localize implementation and archive symbols at final link
 and keep the owning code alive through recovery and quiescence. Before unloading,

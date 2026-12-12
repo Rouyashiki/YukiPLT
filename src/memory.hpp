@@ -6,8 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 
+#include "checked_lock.hpp"
 #include "common.hpp"
 #include "vma.hpp"
 #include "yukiplt.hpp"
@@ -264,7 +264,7 @@ const PlatformOps& active_ops() noexcept;
 // Per-copy operation lock serializing maps, permissions, slots and Registry.
 // Lock order is linker -> op; never enter the loader while holding op.
 // Other library copies and third-party writers remain independent. Never destroyed.
-std::mutex& op_mutex() noexcept;
+CheckedMutex& op_mutex() noexcept;
 
 }  // namespace yukiplt::detail
 

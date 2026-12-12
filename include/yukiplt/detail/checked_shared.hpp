@@ -20,7 +20,7 @@ namespace shared_storage {
 // A zero strong count is terminal even while the block still has weak owners.
 inline bool retain(std::atomic<std::size_t>& count) noexcept {
   auto n = count.load(std::memory_order_relaxed);
-  while (n != 0 && n != std::numeric_limits<std::size_t>::max()) {
+  while (n != 0 && n != (std::numeric_limits<std::size_t>::max)()) {
     if (count.compare_exchange_weak(n, n + 1, std::memory_order_acquire, std::memory_order_relaxed))
       return true;
   }

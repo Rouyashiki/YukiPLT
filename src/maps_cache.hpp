@@ -51,7 +51,7 @@ class SnapshotParser {
   uintptr_t previous_ = 0;
 };
 struct MapsCacheAccess {
-  static std::shared_ptr<MapsCacheState> get(const MapsCache& cache) noexcept;
+  static MapsCacheOwner get(const MapsCache& cache) noexcept;
 };
 Error process_entry() noexcept;
 Error initialize_c_store() noexcept;

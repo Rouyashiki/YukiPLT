@@ -17,6 +17,9 @@
 #include <vector>
 
 #include "yukiplt.h"
+#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
+#include "yukiplt/detail/checked_shared.hpp"
+#endif
 
 /// \brief Portable ELF type definitions for YukiPLT.
 ///
@@ -762,6 +765,11 @@ struct RecoveryDiagnostic;
 namespace detail {
 struct MapsCacheState;
 struct MapsCacheAccess;
+#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
+using MapsCacheOwner = CheckedShared<MapsCacheState>;
+#else
+using MapsCacheOwner = std::shared_ptr<MapsCacheState>;
+#endif
 }  // namespace detail
 
 // Owning permission snapshot. Serialize access, including moves and destruction.
@@ -780,7 +788,7 @@ class MapsCache {
 
  private:
   friend struct detail::MapsCacheAccess;
-  std::shared_ptr<detail::MapsCacheState> state_;
+  detail::MapsCacheOwner state_;
 };
 using ForkConfig = yukiplt_c_fork_config;
 using ForkStatus = yukiplt_c_fork_status;

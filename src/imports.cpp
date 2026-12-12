@@ -6,16 +6,19 @@
 #include <algorithm>
 #include <bitset>
 #include <cstring>
-#include <iterator>
 #include <limits>
-#include <map>
-#include <new>
-#include <set>
-#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 
+#include "checked_index.hpp"
 #include "common.hpp"
 #include "elf.hpp"
 #include "yukiplt.hpp"
+
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Import parsing must be compiled with -fno-exceptions"
+#endif
 
 namespace yukiplt::detail {
 namespace {
@@ -161,7 +164,7 @@ struct BatchImportScan {
     return end;
   }
 
-  void finish_names(std::vector<VersionedImportView>& records) const {
+  void finish_names(CheckedSmallVec<VersionedImportView, 0>& records) const noexcept {
     if (!group_long_names) return;
     // All relocation and version errors have been checked in table order. Reuse
     // the batch's scratch records to group long names by their string-table offset.
@@ -183,13 +186,11 @@ struct BatchImportScan {
   }
 };
 
-template <bool Own, bool Budgeted = false>
-Result<ImportSnapshot> walk_imports_impl(const InspectedImage& image,
-                                         void (*visit)(void*, const ImportView&) = nullptr,
-                                         void* context = nullptr,
-                                         BatchImportScan* batch = nullptr) {
-  ImportSnapshot snapshot;
-  if (image.jmprel_count == 0) return snapshot;
+template <bool Budgeted = false>
+Result<size_t> walk_imports_impl(const InspectedImage& image, ImportVisitor visit, void* context,
+                                 BatchImportScan* batch = nullptr) noexcept {
+  size_t skipped = 0;
+  if (image.jmprel_count == 0) return skipped;
   auto count = symbol_count(image);
   if (!count) return count.error();
   if (!readable(image, image.strtab, image.strsz)) return Error::Make(ErrorCode::kOutOfBounds);
@@ -198,7 +199,7 @@ Result<ImportSnapshot> walk_imports_impl(const InspectedImage& image,
   // not, so all of them take part in the duplicate-slot check — the same rule
   // the function-import scan applies to the tables it reads.  (This legacy
   // path reads only DT_JMPREL and has no scan budget; see yukiplt.h.)
-  std::vector<uintptr_t> addresses;
+  CheckedSmallVec<uintptr_t, 0> addresses;
   const bool collect_addresses = !Budgeted || image.jmprel_count > 1;
   for (size_t i = 0; i < image.jmprel_count; ++i) {
     auto record = read<NativeElfRelocation>(image, image.jmprel, i);
@@ -207,14 +208,15 @@ Result<ImportSnapshot> walk_imports_impl(const InspectedImage& image,
     const auto symbol_index = static_cast<uint32_t>(native_reloc_symbol(rela.r_info));
     const auto type = native_reloc_type(rela.r_info);
     if (type != YUKIPLT_RELOC_JUMP_SLOT || symbol_index == 0) {
-      ++snapshot.skipped_relocations;
+      ++skipped;
       if (type != 0) {
         uintptr_t destination;
         if (!image.resolve_address(static_cast<uintptr_t>(rela.r_offset), destination))
           return Error::Make(ErrorCode::kIntegerOverflow);
         if constexpr (Budgeted)
           if (auto error = batch->budget.take_objects<uintptr_t>(1)) return error;
-        if (collect_addresses) addresses.push_back(destination);
+        if (collect_addresses)
+          if (Error e = small_vec_error(addresses.try_push_back(destination))) return e;
       }
       continue;
     }
@@ -242,33 +244,36 @@ Result<ImportSnapshot> walk_imports_impl(const InspectedImage& image,
       if (auto error = batch->budget.take_objects<VersionedImportView>(1)) return error;
       if (auto error = batch->budget.take_objects<uintptr_t>(1)) return error;
     }
-    if constexpr (Own) {
-      snapshot.imports.push_back(
-          {std::string(name, static_cast<size_t>(end - name)), symbol_index, i, address});
-    } else {
-      visit(context,
-            {std::string_view(name, static_cast<size_t>(end - name)), symbol_index, i, address});
-    }
-    if (collect_addresses) addresses.push_back(address);
+    if (Error e = visit(context, {std::string_view(name, static_cast<size_t>(end - name)),
+                                  symbol_index, i, address}))
+      return e;
+    if (collect_addresses)
+      if (Error e = small_vec_error(addresses.try_push_back(address))) return e;
   }
   // Preserve table order in the snapshot; sort a separate address list so
   // thousands of imports do not require quadratic duplicate detection.
   std::sort(addresses.begin(), addresses.end());
   if (std::adjacent_find(addresses.begin(), addresses.end()) != addresses.end())
     return Error::Make(ErrorCode::kCorruptedElf);
-  return snapshot;
+  return skipped;
 }
 }  // namespace
 
-Error walk_imports(const InspectedImage& image, void (*visit)(void*, const ImportView&),
-                   void* context, size_t& skipped) {
-  auto result = walk_imports_impl<false>(image, visit, context);
+Error walk_imports(const InspectedImage& image, ImportVisitor visit, void* context,
+                   size_t& skipped) noexcept {
+  auto result = walk_imports_impl(image, visit, context);
   if (!result) return result.error();
-  skipped = result.value().skipped_relocations;
+  skipped = result.value();
   return Error::Ok();
 }
-Result<ImportSnapshot> snapshot_imports(const InspectedImage& image) {
-  return walk_imports_impl<true>(image);
+
+Result<ImportScanView> scan_import_views(const InspectedImage& image) noexcept {
+  ImportScanView result;
+  auto append = [](void* context, const ImportView& entry) noexcept {
+    return small_vec_error(static_cast<ImportScanView*>(context)->imports.try_push_back(entry));
+  };
+  if (Error e = walk_imports(image, append, &result, result.skipped_relocations)) return e;
+  return result;
 }
 
 // Relocation resolver
@@ -279,11 +284,11 @@ Expected<CheckedSmallVec<ResolvedSlot>, Error> resolve_slots(const InspectedImag
 
   // Validate all JMPREL metadata and reject duplicate slots before filtering.
   // Undefined imports require relocation scanning, not hash lookup.
-  auto snapshot = snapshot_imports(image);
+  auto snapshot = scan_import_views(image);
   if (!snapshot) return snapshot.error();
 
   CheckedSmallVec<ResolvedSlot> slots;
-  for (const ImportInfo& entry : snapshot.value().imports) {
+  for (const ImportView& entry : snapshot.value().imports) {
     if (entry.symbol != symbol_name) continue;
     if (Error e = small_vec_error(slots.try_push_back({entry.slot_address, entry.symbol_index})))
       return e;
@@ -326,15 +331,15 @@ Result<T> read_version(const InspectedImage& image, uintptr_t address, size_t in
   return value;
 }
 
-template <typename Text>
-Result<Text> string_at(const InspectedImage& image, uint32_t offset, ScanBudget& budget) {
+Result<std::string_view> string_at(const InspectedImage& image, uint32_t offset,
+                                   ScanBudget& budget) {
   if (offset >= image.strsz || !readable(image, image.strtab, image.strsz))
     return Error::Make(ErrorCode::kCorruptedElf);
   const char* begin = reinterpret_cast<const char*>(image.strtab + offset);
   const auto* end = static_cast<const char*>(std::memchr(begin, 0, image.strsz - offset));
   if (end == nullptr || end == begin) return Error::Make(ErrorCode::kCorruptedElf);
   if (Error e = budget.take_bytes(static_cast<size_t>(end - begin) + 1)) return e;
-  return Text(begin, static_cast<size_t>(end - begin));
+  return std::string_view(begin, static_cast<size_t>(end - begin));
 }
 
 Result<uintptr_t> advance(uintptr_t base, uint32_t offset, size_t minimum) {
@@ -373,39 +378,36 @@ struct NamedVersionData {
   Text name;
   Text dependency;
 };
+// Charge the same logical owning records for both SDK and borrowed queries.
 using NamedVersion = NamedVersionData<std::string>;
+using VersionNames = CheckedSmallVec<NamedVersionData<std::string_view>, 0>;
 
 struct VersionScan {
   ScanBudget& budget;
-  std::map<uintptr_t, uintptr_t> ranges;
+  CheckedIndex<uintptr_t> ranges;
   std::bitset<1u << 15> indices;
 
   Error claim_index(uint16_t index) {
-    if (indices.test(index)) return Error::Make(ErrorCode::kCorruptedElf);
-    indices.set(index);
+    if (index >= indices.size() || indices[index]) return Error::Make(ErrorCode::kCorruptedElf);
+    indices[index] = true;
     return budget.take_objects<NamedVersion>(1);
   }
 };
 
-Error claim_range(std::map<uintptr_t, uintptr_t>& ranges, uintptr_t address, size_t size,
-                  ScanBudget& budget) {
+bool overlaps(const CheckedIndex<uintptr_t>& ranges, uintptr_t start, uintptr_t end) noexcept {
+  const auto [previous, next] = ranges.neighbors(start);
+  return (next != ranges.end() && next->first < end) ||
+         (previous != ranges.end() && previous->second > start);
+}
+
+Error claim_range(CheckedIndex<uintptr_t>& ranges, uintptr_t address, size_t size,
+                  ScanBudget& budget) noexcept {
   uintptr_t end;
   if (!safe_add(address, size, end)) return Error::Make(ErrorCode::kIntegerOverflow);
-  const auto next = ranges.empty() || ranges.rbegin()->first < address
-                        ? ranges.end()
-                        : ranges.lower_bound(address);
-  if ((next != ranges.end() && next->first < end) ||
-      (next != ranges.begin() && std::prev(next)->second > address))
-    return Error::Make(ErrorCode::kCorruptedElf);
-  // Charge a node-based map entry at its real cost: the pair plus the parent,
-  // left, right links and color a red-black tree node carries (R-10).
-  struct RangeNodeCost {
-    void* links[3];
-    uintptr_t color;
-    std::pair<uintptr_t, uintptr_t> value;
-  };
-  if (Error e = budget.take_objects<RangeNodeCost>(1)) return e;
-  ranges.emplace_hint(next, address, end);
+  if (overlaps(ranges, address, end)) return Error::Make(ErrorCode::kCorruptedElf);
+  // Preserve the six-word logical charge for the range and tree bookkeeping.
+  if (Error e = budget.take_bytes(6 * sizeof(uintptr_t))) return e;
+  if (!ranges.try_emplace(address, end)) return Error::Make(ErrorCode::kOutOfMemory);
   return Error::Ok();
 }
 
@@ -420,16 +422,15 @@ Result<T> read_record(const InspectedImage& image, uintptr_t address, VersionSca
 // Validate every linked entry, even versions that no selected import uses.
 // Forward, non-overlapping relative offsets and exact terminal links bound
 // traversal by both the declared counts and the readable mapping.
-template <typename Text>
-Error read_needs(const InspectedImage& image, uintptr_t address, uint64_t count,
-                 std::vector<NamedVersionData<Text>>& out, VersionScan& scan) {
+Error read_needs(const InspectedImage& image, uintptr_t address, uint64_t count, VersionNames& out,
+                 VersionScan& scan) {
   for (uint64_t i = 0; i < count; ++i) {
     auto record = read_record<NativeElfVerneed>(image, address, scan);
     if (!record) return record.error();
     const auto& need = record.value();
     if (need.vn_version != 1 || need.vn_cnt == 0 || (i + 1 == count) != (need.vn_next == 0))
       return Error::Make(ErrorCode::kCorruptedElf);
-    auto file = string_at<Text>(image, need.vn_file, scan.budget);
+    auto file = string_at(image, need.vn_file, scan.budget);
     if (!file) return file.error();
     auto aux = advance(address, need.vn_aux, sizeof(NativeElfVerneed));
     if (!aux) return aux.error();
@@ -448,11 +449,13 @@ Error read_needs(const InspectedImage& image, uintptr_t address, uint64_t count,
         return Error::Make(ErrorCode::kCorruptedElf);
       if (Error e = scan.claim_index(index)) return e;
       if (Error e = scan.budget.take_bytes(file.value().size() + 1)) return e;
-      auto name = string_at<Text>(image, value.vna_name, scan.budget);
+      auto name = string_at(image, value.vna_name, scan.budget);
       if (!name) return name.error();
       if (elf_hash_value(name.value().data()) != value.vna_hash)
         return Error::Make(ErrorCode::kCorruptedElf);
-      out.push_back({index, VersionSource::kNeeded, std::move(name.value()), file.value()});
+      if (Error e = small_vec_error(
+              out.try_push_back({index, VersionSource::kNeeded, name.value(), file.value()})))
+        return e;
       if (value.vna_next != 0) {
         aux = advance(aux.value(), value.vna_next, sizeof(NativeElfVernaux));
         if (!aux) return aux.error();
@@ -463,9 +466,8 @@ Error read_needs(const InspectedImage& image, uintptr_t address, uint64_t count,
   return Error::Ok();
 }
 
-template <typename Text>
 Error read_definitions(const InspectedImage& image, uintptr_t address, uint64_t count,
-                       std::vector<NamedVersionData<Text>>& out, VersionScan& scan) {
+                       VersionNames& out, VersionScan& scan) {
   for (uint64_t i = 0; i < count; ++i) {
     auto record = read_record<NativeElfVerdef>(image, address, scan);
     if (!record) return record.error();
@@ -489,12 +491,14 @@ Error read_definitions(const InspectedImage& image, uintptr_t address, uint64_t 
       if (!item) return item.error();
       if ((j + 1 == definition.vd_cnt) != (item.value().vda_next == 0))
         return Error::Make(ErrorCode::kCorruptedElf);
-      auto name = string_at<Text>(image, item.value().vda_name, scan.budget);
+      auto name = string_at(image, item.value().vda_name, scan.budget);
       if (!name) return name.error();
       if (j == 0) {
         if (elf_hash_value(name.value().data()) != definition.vd_hash)
           return Error::Make(ErrorCode::kCorruptedElf);
-        out.push_back({index, VersionSource::kDefined, std::move(name.value()), {}});
+        if (Error e = small_vec_error(
+                out.try_push_back({index, VersionSource::kDefined, name.value(), {}})))
+          return e;
       }
       if (item.value().vda_next != 0) {
         aux = advance(aux.value(), item.value().vda_next, sizeof(NativeElfVerdaux));
@@ -509,17 +513,17 @@ Error read_definitions(const InspectedImage& image, uintptr_t address, uint64_t 
 }  // namespace
 
 namespace {
-template <typename Version = SymbolVersion, typename EntryAt, typename Prepare, typename Store>
-Error resolve_versions_impl(const InspectedImage& image, size_t count, EntryAt entry_at,
-                            Prepare prepare, Store store, ScanBudget& budget) {
+template <typename EntryAt>
+Error resolve_version_views(const InspectedImage& image, size_t count, EntryAt entry_at,
+                            ScanBudget& budget) noexcept {
   auto tags = version_tags(image);
   if (!tags) return tags.error();
   const auto& t = tags.value();
   if (t.present[1] != t.present[2] || t.present[3] != t.present[4] ||
       (!t.present[0] && (t.present[1] || t.present[3])))
     return Error::Make(ErrorCode::kCorruptedElf);
-  using Named = NamedVersionData<decltype(Version::name)>;
-  std::vector<Named> versions;
+  using Named = NamedVersionData<std::string_view>;
+  VersionNames versions;
   VersionScan scan{budget, {}, {}};
   for (size_t pair : {size_t{1}, size_t{3}}) {
     if (!t.present[pair]) continue;
@@ -542,25 +546,22 @@ Error resolve_versions_impl(const InspectedImage& image, size_t count, EntryAt e
     // A referenced symbol proves this contiguous VERSYM prefix exists. Do not
     // use a LOAD-derived dynsym upper bound as an exact version-table count.
     uintptr_t last = 0;
-    for (size_t i = 0; i < count; ++i) last = std::max(last, uintptr_t{entry_at(i).symbol_index});
+    for (size_t i = 0; i < count; ++i)
+      last = std::max(last, uintptr_t{entry_at(i).import.symbol_index});
     uintptr_t count, bytes, end;
     if (!safe_add(last, 1, count) || !safe_mul(count, sizeof(NativeElfHalf), bytes) ||
         !safe_add(versym, bytes, end))
       return Error::Make(ErrorCode::kIntegerOverflow);
     if (!readable(image, versym, bytes)) return Error::Make(ErrorCode::kOutOfBounds);
-    const auto next = scan.ranges.lower_bound(versym);
-    if ((next != scan.ranges.end() && next->first < end) ||
-        (next != scan.ranges.begin() && std::prev(next)->second > versym))
-      return Error::Make(ErrorCode::kCorruptedElf);
+    if (overlaps(scan.ranges, versym, end)) return Error::Make(ErrorCode::kCorruptedElf);
   }
   if (Error e = budget.take_objects<VersionedImport>(count)) return e;
-  prepare(count);
   for (size_t i = 0; i < count; ++i) {
     auto& entry = entry_at(i);
-    Version version;
+    auto& version = entry.version;
     version.table_present = t.present[0];
     if (t.present[0]) {
-      auto value = read_version<NativeElfHalf>(image, versym, entry.symbol_index);
+      auto value = read_version<NativeElfHalf>(image, versym, entry.import.symbol_index);
       if (!value) return value.error();
       version.index = value.value() & kVersionMask;
       version.hidden = (value.value() & kHiddenBit) != 0;
@@ -571,7 +572,7 @@ Error resolve_versions_impl(const InspectedImage& image, size_t count, EntryAt e
                              [](const Named& v, uint16_t index) { return v.index < index; });
         if (found == versions.end() || found->index != version.index)
           return Error::Make(ErrorCode::kCorruptedElf);
-        auto symbol = read_version<NativeElfSym>(image, image.symtab, entry.symbol_index);
+        auto symbol = read_version<NativeElfSym>(image, image.symtab, entry.import.symbol_index);
         if (!symbol) return symbol.error();
         if ((symbol.value().st_shndx == SHN_UNDEF) != (found->source == VersionSource::kNeeded))
           return Error::Make(ErrorCode::kCorruptedElf);
@@ -582,41 +583,11 @@ Error resolve_versions_impl(const InspectedImage& image, size_t count, EntryAt e
         version.source = found->source;
       }
     }
-    store(i, std::move(version));
   }
   return Error::Ok();
 }
 
 }  // namespace
-
-Result<VersionedImportSnapshot> resolve_versions(const InspectedImage& image,
-                                                 std::vector<ImportInfo> imports,
-                                                 size_t skipped_relocations,
-                                                 ScanBudget* shared_budget) {
-  ScanBudget local_budget;
-  ScanBudget& budget = shared_budget ? *shared_budget : local_budget;
-  VersionedImportSnapshot result;
-  result.skipped_relocations = skipped_relocations;
-  auto error = resolve_versions_impl(
-      image, imports.size(), [&](size_t i) -> ImportInfo& { return imports[i]; },
-      [&](size_t count) { result.imports.reserve(count); },
-      [&](size_t i, SymbolVersion version) {
-        result.imports.push_back({std::move(imports[i]), std::move(version)});
-      },
-      budget);
-  if (error) return error;
-  return result;
-}
-
-Result<VersionedImportSnapshot> snapshot_versioned_imports(const InspectedImage& image,
-                                                           CauseContext* cause) {
-  auto raw = snapshot_imports(image);
-  if (!raw) return raw.error();
-  ScanBudget budget;
-  budget.cause = cause;
-  return resolve_versions(image, std::move(raw.value().imports), raw.value().skipped_relocations,
-                          &budget);
-}
 
 Error validate_selector(const ImportSelector& selector) noexcept {
   if (selector.symbol == nullptr) return Error::Make(ErrorCode::kNullPointer);
@@ -687,44 +658,34 @@ Result<size_t> select_import(const VersionedScanView& scan, const ImportSelector
   return select_import_impl(scan, selector);
 }
 
-VersionedImport own_import(const VersionedImportView& entry) {
-  const auto& v = entry.version;
-  return {{std::string(entry.import.symbol), entry.import.symbol_index,
-           entry.import.relocation_index, entry.import.slot_address},
-          {std::string(v.name), std::string(v.dependency), v.index, v.table_present, v.hidden,
-           v.source}};
-}
-FunctionImport own_import(const FunctionImportView& entry) {
-  return {own_import(entry.base), entry.source, entry.relocation_type, entry.symbol_type};
-}
-
 static Result<VersionedScanView> scan_versioned_views_impl(const InspectedImage& image,
                                                            ScanBudget& budget,
-                                                           BatchImportScan* batch) {
+                                                           BatchImportScan* batch) noexcept {
   VersionedScanView result;
-  auto visit = [](void* context, const ImportView& entry) {
-    static_cast<VersionedScanView*>(context)->imports.push_back({entry, {}});
+  auto visit = [](void* context, const ImportView& entry) noexcept {
+    auto& records = static_cast<VersionedScanView*>(context)->imports;
+    return small_vec_error(records.try_push_back({entry, {}}));
   };
-  auto raw = batch ? walk_imports_impl<false, true>(image, visit, &result, batch)
-                   : walk_imports_impl<false>(image, visit, &result);
+  auto raw = batch ? walk_imports_impl<true>(image, visit, &result, batch)
+                   : walk_imports_impl(image, visit, &result);
   if (!raw) return raw.error();
-  result.skipped_relocations = raw.value().skipped_relocations;
-  auto error = resolve_versions_impl<SymbolVersionView>(
+  result.skipped_relocations = raw.value();
+  auto error = resolve_version_views(
       image, result.imports.size(),
-      [&](size_t i) -> ImportView& { return result.imports[i].import; }, [](size_t) {},
-      [&](size_t i, SymbolVersionView version) { result.imports[i].version = version; }, budget);
+      [&](size_t i) -> VersionedImportView& { return result.imports[i]; }, budget);
   if (error) return error;
   if (batch) batch->finish_names(result.imports);
   return result;
 }
 
-Result<VersionedScanView> scan_versioned_views(const InspectedImage& image, CauseContext* cause) {
+Result<VersionedScanView> scan_versioned_views(const InspectedImage& image,
+                                               CauseContext* cause) noexcept {
   ScanBudget budget;
   budget.cause = cause;
   return scan_versioned_views_impl(image, budget, nullptr);
 }
 Result<VersionedScanView> scan_batch_versioned_views(const InspectedImage& image,
-                                                     ScanBudget& budget) {
+                                                     ScanBudget& budget) noexcept {
   BatchImportScan batch{budget, image.strsz};
   return scan_versioned_views_impl(image, budget, &batch);
 }
@@ -742,7 +703,7 @@ bool resolve_slot(const InspectedImage& image, uint64_t r_offset, uintptr_t& out
 }  // namespace
 
 Error decode_dynamic_relocations(const InspectedImage& image, RelocVisitor visit, void* context,
-                                 ScanBudget* budget) {
+                                 ScanBudget* budget) noexcept {
   if (image.rela_size == 0) return Error::Ok();
   if (image.rela_ent != 0 && image.rela_ent != sizeof(NativeElfRelocation))
     return Error::Make(ErrorCode::kUnsupportedFormat);
@@ -856,7 +817,7 @@ constexpr uint64_t kKnownGroupFlags =
 }  // namespace
 
 Error decode_android_packed(const InspectedImage& image, RelocVisitor visit, void* context,
-                            ScanBudget* budget) {
+                            ScanBudget* budget) noexcept {
   if (image.android_rela_size == 0) return Error::Ok();
   if (image.android_rela_size > kMaxPackedBytes)
     return with_cause(Error::Make(ErrorCode::kOutOfBounds), ErrorCause::kScanBudget,
@@ -1018,23 +979,21 @@ uint32_t source_bit(RelocationSource source) noexcept {
 // Per-scan state shared by every source.  The dynsym bound and the string
 // table are validated on the first record that needs a symbol, so an image
 // with nothing to import never has its hash table or strings read.
-template <typename Snapshot>
 struct ScanState {
   const InspectedImage& image;
-  Snapshot& result;
+  FunctionScanView& result;
   ScanBudget& budget;
   uint32_t address_tables;
   /// Destination of every non-NONE record.  Duplicates are detected as each
   /// record is decoded (AGENTS: checked early, before later records or
   /// version metadata are materialized), so this is an ordered set.
-  std::set<uintptr_t> slots;
-  std::map<uintptr_t, uintptr_t> slot_ranges;
+  CheckedSet slots;
+  CheckedIndex<uintptr_t> slot_ranges;
   size_t symbol_bound = 0;
   bool symbols_ready = false;
 };
 
-template <typename Snapshot>
-Error ensure_symbols(ScanState<Snapshot>& state) {
+Error ensure_symbols(ScanState& state) {
   if (state.symbols_ready) return Error::Ok();
   auto bound = dynamic_symbol_count(state.image);
   if (!bound) return bound.error();
@@ -1045,8 +1004,7 @@ Error ensure_symbols(ScanState<Snapshot>& state) {
   return Error::Ok();
 }
 
-template <typename Snapshot>
-Result<NativeElfSym> function_symbol(const ScanState<Snapshot>& state, uint32_t index) {
+Result<NativeElfSym> function_symbol(const ScanState& state, uint32_t index) {
   if (index == 0 || index >= state.symbol_bound) return Error::Make(ErrorCode::kCorruptedElf);
   return read_version<NativeElfSym>(state.image, state.image.symtab, index);
 }
@@ -1054,8 +1012,7 @@ Result<NativeElfSym> function_symbol(const ScanState<Snapshot>& state, uint32_t 
 // Read a record's symbol name (bounded by STRSZ), ELF symbol type and whether it
 // is undefined.  An empty name is recorded as-is, as the legacy snapshot does;
 // no selector can match it, because a selector's symbol must be non-empty.
-template <typename Snapshot, typename Text>
-Error read_symbol(const ScanState<Snapshot>& state, uint32_t symbol_index, Text& name,
+Error read_symbol(const ScanState& state, uint32_t symbol_index, std::string_view& name,
                   uint8_t& symbol_type, bool& undefined) {
   const InspectedImage& image = state.image;
   auto symbol = function_symbol(state, symbol_index);
@@ -1066,7 +1023,7 @@ Error read_symbol(const ScanState<Snapshot>& state, uint32_t symbol_index, Text&
   const auto* end = static_cast<const char*>(std::memchr(begin, 0, image.strsz - sym.st_name));
   if (end == nullptr) return Error::Make(ErrorCode::kCorruptedElf);
   if (Error e = state.budget.take_bytes(static_cast<size_t>(end - begin) + 1)) return e;
-  name = Text(begin, static_cast<size_t>(end - begin));
+  name = std::string_view(begin, static_cast<size_t>(end - begin));
   symbol_type = static_cast<uint8_t>(ELF64_ST_TYPE(sym.st_info));
   undefined = sym.st_shndx == kShnUndef;
   return Error::Ok();
@@ -1096,11 +1053,8 @@ constexpr size_t riscv64_relocation_width(uint32_t type) noexcept {
   }
 }
 
-template <typename Snapshot>
-Error remember_destination(ScanState<Snapshot>& state, const DecodedReloc& reloc) {
+Error remember_destination(ScanState& state, const DecodedReloc& reloc) {
   if (reloc.type == 0) return Error::Ok();
-  // A tree node contains three links and a color in addition to its value.
-  constexpr size_t node_overhead = sizeof(void*) * 4;
   if (kNativeHasRiscv64FunctionAddress && state.address_tables != 0) {
     size_t width = riscv64_relocation_width(reloc.type);
     if (reloc.type == 4) {  // R_RISCV_COPY occupies the destination symbol's size.
@@ -1111,21 +1065,16 @@ Error remember_destination(ScanState<Snapshot>& state, const DecodedReloc& reloc
     }
     return claim_range(state.slot_ranges, reloc.slot_address, width, state.budget);
   }
-  auto& slots = state.slots;
-  const auto position = slots.empty() || *slots.rbegin() < reloc.slot_address
-                            ? slots.end()
-                            : slots.lower_bound(reloc.slot_address);
-  if (position != slots.end() && *position == reloc.slot_address)
-    return Error::Make(ErrorCode::kCorruptedElf);
-  if (Error e = state.budget.take_bytes(node_overhead + sizeof(uintptr_t))) return e;
-  slots.emplace_hint(position, reloc.slot_address);
+  if (state.slots.contains(reloc.slot_address)) return Error::Make(ErrorCode::kCorruptedElf);
+  // Keep the original five-word charge for each distinct destination.
+  if (Error e = state.budget.take_bytes(5 * sizeof(uintptr_t))) return e;
+  if (!state.slots.try_insert(reloc.slot_address)) return Error::Make(ErrorCode::kOutOfMemory);
   return Error::Ok();
 }
 
 // Keep function records with their actual source and type. R_RISCV_64 needs
 // explicit opt-in for this table because it also describes ordinary data.
-template <typename Snapshot>
-Error keep(ScanState<Snapshot>& state, const DecodedReloc& reloc) {
+Error keep(ScanState& state, const DecodedReloc& reloc) {
   if (Error e = remember_destination(state, reloc)) return e;
   const auto source = to_public_source(reloc.source);
   const uint32_t type = function_type_bit(reloc.type);
@@ -1143,8 +1092,8 @@ Error keep(ScanState<Snapshot>& state, const DecodedReloc& reloc) {
       (!address || !state.image.addr_in_load(reloc.slot_address, kNativeSlotSize)))
     return Error::Make(ErrorCode::kCorruptedElf);
   if (Error e = ensure_symbols(state)) return e;
-  if (Error e = state.budget.template take_objects<FunctionReloc>(1)) return e;
-  typename decltype(state.result.records)::value_type record;
+  if (Error e = state.budget.take_objects<FunctionReloc>(1)) return e;
+  FunctionRelocView record;
   if (Error e = read_symbol(state, reloc.symbol_index, record.entry.base.import.symbol,
                             record.entry.symbol_type, record.symbol_undefined))
     return e;
@@ -1155,20 +1104,18 @@ Error keep(ScanState<Snapshot>& state, const DecodedReloc& reloc) {
   record.entry.relocation_type = reloc.type;
   record.addend = reloc.addend;
   record.slot_eligible = slot_eligible;
-  state.result.records.push_back(std::move(record));
-  return Error::Ok();
+  return small_vec_error(state.result.records.try_push_back(record));
 }
 
-template <typename Snapshot>
-Error visit_record(void* context, const DecodedReloc& reloc) {
-  return keep(*static_cast<ScanState<Snapshot>*>(context), reloc);
+Error visit_record(void* context, const DecodedReloc& reloc) noexcept {
+  return keep(*static_cast<ScanState*>(context), reloc);
 }
 
 }  // namespace
 
-template <typename Snapshot, typename Version>
-Result<Snapshot> scan_functions_impl(const InspectedImage& image, FunctionScanSources scan_sources,
-                                     ScanBudget* shared_budget) {
+Result<FunctionScanView> scan_function_views(const InspectedImage& image,
+                                             FunctionScanSources scan_sources,
+                                             ScanBudget* shared_budget) noexcept {
   const uint32_t sources = scan_sources.tables;
   if (Error e = validate_sources(sources)) return e;
   // Scanning DT_RELA or DT_ANDROID_RELA refuses an image whose relocation tags
@@ -1179,10 +1126,10 @@ Result<Snapshot> scan_functions_impl(const InspectedImage& image, FunctionScanSo
       (sources & (kSourceNativeDynamic | kSourceNativeAndroidPacked)) != 0)
     return Error::Make(ErrorCode::kUnsupportedFormat);
 
-  Snapshot result;
+  FunctionScanView result;
   ScanBudget local_budget;
   ScanBudget& budget = shared_budget ? *shared_budget : local_budget;
-  ScanState<Snapshot> state{image, result, budget, scan_sources.address_tables, {}, {}};
+  ScanState state{image, result, budget, scan_sources.address_tables, {}, {}};
 
   if ((sources & kSourceJmprel) != 0 && image.jmprel_count != 0) {
     if (Error e = budget.take_records(image.jmprel_count)) return e;
@@ -1208,45 +1155,20 @@ Result<Snapshot> scan_functions_impl(const InspectedImage& image, FunctionScanSo
     }
   }
   if (sources & kSourceNativeDynamic) {
-    if (Error e = decode_dynamic_relocations(image, visit_record<Snapshot>, &state, &budget))
-      return e;
+    if (Error e = decode_dynamic_relocations(image, visit_record, &state, &budget)) return e;
   }
   if (sources & kSourceNativeAndroidPacked) {
-    if (Error e = decode_android_packed(image, visit_record<Snapshot>, &state, &budget)) return e;
+    if (Error e = decode_android_packed(image, visit_record, &state, &budget)) return e;
   }
   state.slots = {};
   state.slot_ranges = {};
 
   // Preserve the logical budget and its order while attaching versions in place.
   if (Error e = budget.take_objects<ImportInfo>(result.records.size())) return e;
-  auto error = resolve_versions_impl<Version>(
+  auto error = resolve_version_views(
       image, result.records.size(),
-      [&](size_t i) -> auto& { return result.records[i].entry.base.import; }, [](size_t) {},
-      [&](size_t i, Version version) { result.records[i].entry.base.version = std::move(version); },
-      budget);
+      [&](size_t i) -> VersionedImportView& { return result.records[i].entry.base; }, budget);
   if (error) return error;
-  return result;
-}
-
-Result<RawFunctionSnapshot> scan_function_imports(const InspectedImage& image,
-                                                  FunctionScanSources sources, ScanBudget* budget) {
-  return scan_functions_impl<RawFunctionSnapshot, SymbolVersion>(image, sources, budget);
-}
-Result<FunctionScanView> scan_function_views(const InspectedImage& image,
-                                             FunctionScanSources sources, ScanBudget* budget) {
-  return scan_functions_impl<FunctionScanView, SymbolVersionView>(image, sources, budget);
-}
-
-Result<FunctionImportSnapshot> snapshot_function_imports(const InspectedImage& image,
-                                                         uint32_t sources) {
-  ScanBudget budget;
-  auto scan = scan_function_imports(image, {sources}, &budget);
-  if (!scan) return scan.error();
-  FunctionImportSnapshot result;
-  result.skipped_relocations = scan.value().skipped_relocations;
-  if (Error e = budget.take_objects<FunctionImport>(scan.value().records.size())) return e;
-  result.imports.reserve(scan.value().records.size());
-  for (auto& record : scan.value().records) result.imports.push_back(std::move(record.entry));
   return result;
 }
 
@@ -1353,202 +1275,3 @@ Result<size_t> select_function_reloc(const FunctionScanView& scan,
 }
 
 }  // namespace yukiplt::detail
-
-namespace yukiplt {
-namespace {
-bool same_image(const ImageView& a, const ImageView& b) noexcept {
-  return a.load_bias == b.load_bias && a.phdr_table == b.phdr_table &&
-         a.phdr_count == b.phdr_count && a.instance_token == b.instance_token;
-}
-struct OwnedMatch {
-  TextMatchKind kind;
-  std::string text;
-  bool matches(std::string_view value) const noexcept {
-    switch (kind) {
-      case TextMatchKind::kAny:
-        return true;
-      case TextMatchKind::kExact:
-        return value == text;
-      case TextMatchKind::kPrefix:
-        return value.substr(0, text.size()) == text;
-      case TextMatchKind::kSuffix:
-        return value.size() >= text.size() && value.substr(value.size() - text.size()) == text;
-      case TextMatchKind::kSubstring:
-        return value.find(text) != std::string_view::npos;
-    }
-    return false;
-  }
-};
-struct OwnedPattern {
-  OwnedMatch path;
-  OwnedMatch symbol;
-  bool matches(const std::string& image_path, const std::string& symbol_name) const noexcept {
-    return path.matches(image_path) && symbol.matches(symbol_name);
-  }
-};
-bool valid(const TextMatch& match) noexcept {
-  return match.kind <= TextMatchKind::kSubstring &&
-         (match.kind != TextMatchKind::kAny || match.text.empty()) &&
-         (match.text.empty() || match.text.data() != nullptr);
-}
-Result<OwnedPattern> copy_pattern(const CandidatePattern& pattern, detail::ScanBudget& budget) {
-  if (!valid(pattern.path) || !valid(pattern.symbol))
-    return Error::Make(ErrorCode::kInvalidArgument);
-  if (Error e = budget.take_bytes(pattern.path.text.size())) return e;
-  if (Error e = budget.take_bytes(pattern.symbol.text.size())) return e;
-  return OwnedPattern{{pattern.path.kind, std::string(pattern.path.text)},
-                      {pattern.symbol.kind, std::string(pattern.symbol.text)}};
-}
-}  // namespace
-
-static Result<std::vector<FunctionCandidate>> expand_impl(const NamedImage* images, size_t count,
-                                                          const CandidateSelection& selection,
-                                                          detail::ScanBudget& budget) {
-  if (Error e = detail::process_entry()) return e;
-  if ((!images && count != 0) || (!selection.exclude && selection.exclude_count != 0))
-    return Error::Make(ErrorCode::kNullPointer);
-  const FunctionImportSelector validation{{"candidate"}, selection.sources, selection.types};
-  if (Error e = detail::validate_function_selector(validation)) return e;
-  const CandidateLimits limits = selection.limits;
-  if (limits.text_bytes > CandidateLimits{}.text_bytes ||
-      limits.candidates > CandidateLimits{}.candidates)
-    return Error::Make(ErrorCode::kInvalidArgument);
-  const auto predicate = selection.predicate;
-  void* const context = selection.context;
-  detail::FunctionScanSources sources;
-  sources.include(validation);
-  const uint32_t types = selection.types;
-  try {
-    auto include = copy_pattern(selection.include, budget);
-    if (!include) return include.error();
-    std::vector<OwnedPattern> exclusions;
-    if (Error e = budget.take_objects<OwnedPattern>(selection.exclude_count)) return e;
-    exclusions.reserve(selection.exclude_count);
-    for (size_t i = 0; i < selection.exclude_count; ++i) {
-      auto pattern = copy_pattern(selection.exclude[i], budget);
-      if (!pattern) return pattern.error();
-      exclusions.push_back(std::move(pattern.value()));
-    }
-    struct Snapshot {
-      ImageView image;
-      std::string path;
-      detail::RawFunctionSnapshot imports;
-    };
-    std::vector<Snapshot> snapshots;
-    if (Error e = budget.take_objects<Snapshot>(count)) return e;
-    snapshots.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-      if (images[i].image.instance_token == 0 && images[i].path.find('\0') != std::string::npos)
-        return Error::Make(ErrorCode::kImageInvalidated);
-      for (size_t j = 0; j < i; ++j)
-        if (same_image(images[i].image, images[j].image))
-          return Error::Make(ErrorCode::kInvalidArgument);
-      if (Error e = budget.take_bytes(images[i].path.size() + 1)) return e;
-      auto snapshot = detail::inspect_function_relocs(images[i].image, sources, &budget,
-                                                      images[i].path.c_str());
-      if (!snapshot) return snapshot.error();
-      snapshots.push_back({images[i].image, images[i].path, std::move(snapshot.value())});
-    }
-    // Every snapshot call has returned: neither the linker nor the op lock is
-    // held below. No user callback runs during snapshot acquisition.
-    std::vector<FunctionCandidate> result;
-    size_t text_remaining = limits.text_bytes;
-    for (auto& snapshot : snapshots) {
-      for (auto& record : snapshot.imports.records) {
-        const auto exact = exact_function_selector(record.entry);
-        if ((exact.types & types) == 0) continue;
-        const auto& symbol = record.entry.base.import.symbol;
-        if (snapshot.path.size() > text_remaining)
-          return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds), ErrorCause::kScanBudget,
-                                    budget.cause);
-        text_remaining -= snapshot.path.size();
-        if (symbol.size() > text_remaining)
-          return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds), ErrorCause::kScanBudget,
-                                    budget.cause);
-        text_remaining -= symbol.size();
-        if (!include.value().matches(snapshot.path, symbol)) continue;
-        bool excluded = false;
-        for (const auto& pattern : exclusions)
-          if (pattern.matches(snapshot.path, symbol)) {
-            excluded = true;
-            break;
-          }
-        if (excluded) continue;
-        if (!detail::function_reloc_acceptable(record))
-          return Error::Make(ErrorCode::kUnsupportedRelocation);
-        if (Error e = budget.take_objects<FunctionCandidate>(1)) return e;
-        if (Error e = budget.take_bytes(snapshot.path.size() + 1)) return e;
-        FunctionCandidate candidate{snapshot.image, snapshot.path, std::move(record.entry)};
-        if (predicate) {
-          Result<bool> keep = Error::Make(ErrorCode::kUnsupportedFormat);
-          try {
-            keep = predicate(candidate, context);
-          } catch (...) {
-            return detail::current_exception_error(detail::ExceptionOrigin::kHostCallback,
-                                                   budget.cause);
-          }
-          if (!keep)
-            return keep.error().ok() ? detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
-                                                          ErrorCause::kHostCallback, budget.cause)
-                                     : keep.error();
-          if (!keep.value()) continue;
-        }
-        if (result.size() == limits.candidates)
-          return detail::with_cause(Error::Make(ErrorCode::kOutOfBounds), ErrorCause::kScanBudget,
-                                    budget.cause);
-        result.push_back(std::move(candidate));
-      }
-    }
-    std::vector<uintptr_t> addresses;
-    if (Error e = budget.take_objects<uintptr_t>(result.size())) return e;
-    addresses.reserve(result.size());
-    for (const auto& candidate : result)
-      addresses.push_back(candidate.selected.base.import.slot_address);
-    std::sort(addresses.begin(), addresses.end());
-    if (std::adjacent_find(addresses.begin(), addresses.end()) != addresses.end())
-      return detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
-                                ErrorCause::kDuplicateTarget, budget.cause);
-    return result;
-  } catch (...) {
-    return detail::current_exception_error(detail::ExceptionOrigin::kInternal, budget.cause);
-  }
-}
-
-Result<std::vector<FunctionCandidate>> detail::expand_candidates_budgeted(
-    const NamedImage* images, size_t count, const CandidateSelection& selection, ScanBudget& budget,
-    OperationDiagnostic* diagnostic) {
-  detail::CauseContext context;
-  auto local_budget = budget;
-  local_budget.cause = &context;
-  auto result = expand_impl(images, count, selection, local_budget);
-  budget.bytes = local_budget.bytes;
-  budget.relocations = local_budget.relocations;
-  if (diagnostic) {
-    *diagnostic = {};
-    diagnostic->error = result ? Error::Ok() : result.error();
-    diagnostic->stage = result ? OperationStage::kComplete : OperationStage::kPrepare;
-    diagnostic->cause = detail::resolve_cause(diagnostic->error, context.value);
-  }
-  return result;
-}
-Result<std::vector<FunctionCandidate>> expand_function_candidates(
-    const NamedImage* images, size_t count, const CandidateSelection& selection) {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error()) return admission.error();
-
-  detail::ScanBudget budget;
-  return expand_impl(images, count, selection, budget);
-}
-Result<std::vector<FunctionCandidate>> expand_function_candidates_diagnosed(
-    const NamedImage* images, size_t count, const CandidateSelection& selection,
-    OperationDiagnostic* diagnostic) {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error()) {
-    yukiplt::detail::admission_diagnostic(diagnostic, admission.error());
-    return admission.error();
-  }
-
-  detail::ScanBudget budget;
-  return detail::expand_candidates_budgeted(images, count, selection, budget, diagnostic);
-}
-}  // namespace yukiplt

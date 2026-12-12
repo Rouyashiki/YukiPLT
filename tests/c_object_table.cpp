@@ -76,13 +76,13 @@ void check_handles() {
   token = result.value();
   const auto stale = token;
   allocations = {0};
-  assert(!table.acquire(token, Kind::kRules));
+  assert(table.acquire(token, Kind::kRules).error().code == ErrorCode::kInvalidArgument);
   assert(table.destroy(token, Kind::kRules).code == ErrorCode::kInvalidArgument);
   assert(token == stale && owner->checks == 0);
   owner->allowed = false;
   assert(table.destroy(token, kKind).code == ErrorCode::kInvalidArgument);
   assert(token == stale && owner->checks == 1);
-  auto lease = table.acquire(token, kKind);
+  auto lease = table.acquire(token, kKind).value();
   assert(lease.get() == owner.get());
   owner->allowed = true;
   owner.reset();
@@ -139,12 +139,12 @@ void check_failures(std::size_t existing) {
     assert(pending.use_count() == 1 && saved.use_count() == existing + 1);
     assert(!table.acquire((existing + 1) ^ salt, kKind));
     for (std::size_t i = 0; i < existing; ++i)
-      assert(table.acquire(tokens[i], kKind).get() == saved.get());
+      assert(table.acquire(tokens[i], kKind).value().get() == saved.get());
 
     allocations = {};
     auto retry = table.publish(pending);
     assert(retry && retry.value() == ((existing + 2) ^ salt));
-    assert(table.acquire(retry.value(), kKind).get() == pending.get());
+    assert(table.acquire(retry.value(), kKind).value().get() == pending.get());
     for (std::size_t i = 0; i < existing; ++i) assert(table.destroy(tokens[i], kKind).ok());
     assert(table.destroy(retry.value(), kKind).ok());
     assert(pending.use_count() == 1 && saved.use_count() == 1);
@@ -195,7 +195,7 @@ void check_growth() {
   for (std::size_t parity = 0; parity < 2; ++parity) {
     for (std::size_t i = parity; i < count; i += 2) {
       uint64_t old = tokens[i];
-      assert(table.acquire(old, kKind).get() == objects[i].get());
+      assert(table.acquire(old, kKind).value().get() == objects[i].get());
       assert(table.destroy(tokens[i], kKind).ok() && tokens[i] == 0);
       assert(!table.acquire(old, kKind) && objects[i].use_count() == 1);
     }

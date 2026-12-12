@@ -1321,4 +1321,113 @@ TEST(MultithreadFork, DispatcherUnsubscribeWaitsForSelectedCycle) {
   EXPECT_TRUE(context.removed.load());
   EXPECT_EQ(dispatcher_unsubscribe(nullptr, token), EINVAL);
 }
+
+TEST(MultithreadFork, DisableAtforkRejectsUncoordinatedChildAndAllowsFreshProcess) {
+  EXPECT_TRUE(disable_atfork().ok());
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (!child) _exit(disable_atfork().code == ErrorCode::kForkChildUnavailable ? 0 : 1);
+  wait_child(child);
+}
+
+TEST(MultithreadFork, PrepareForkCoordinatesWithOperationGuard) {
+  {
+    detail::OperationGuard active_op;
+    ASSERT_TRUE(active_op.error().ok());
+    EXPECT_EQ(prepare_fork().code, ErrorCode::kForkInProgress);
+  }
+  ASSERT_TRUE(prepare_fork().ok());
+  {
+    detail::OperationGuard during_manual;
+    EXPECT_EQ(during_manual.error().code, ErrorCode::kInvalidArgument);
+  }
+  EXPECT_TRUE(after_fork_parent().ok());
+}
+
+TEST(MultithreadFork, UncoordinatedChildCoordinatedForkKeepsGrandchildRejected) {
+  yukiplt_c_fork_callbacks cb{};
+  ForkConfig config{sizeof(ForkConfig),
+                    YUKIPLT_C_FORK_HOST_DISPATCHER,
+                    5000,
+                    &cb,
+                    [](void* ctx, const yukiplt_c_fork_callbacks* callbacks, uint64_t* token) {
+                      *static_cast<yukiplt_c_fork_callbacks*>(ctx) = *callbacks;
+                      *token = 1;
+                      return 0;
+                    },
+                    [](void* ctx, uint64_t) {
+                      *static_cast<yukiplt_c_fork_callbacks*>(ctx) = {};
+                      return 0;
+                    }};
+  ASSERT_TRUE(enable_atfork(config).ok());
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (!child) {
+    cb.prepare(cb.context);
+    const pid_t grandchild = fork();
+    if (grandchild < 0) _exit(1);
+    if (!grandchild) {
+      cb.child(cb.context);
+      _exit(fork_phase(YUKIPLT_C_FORK_REJECTED, YUKIPLT_C_FORK_REASON_PROTOCOL) ? 2 : 0);
+    }
+    cb.parent(cb.context);
+    int status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+      _exit(3);
+    }
+    _exit(0);
+  }
+  wait_child(child);
+  EXPECT_TRUE(disable_atfork().ok());
+}
+
+TEST(MultithreadFork, OverlappingPrepareParentKeepsDrainingUntilLastParent) {
+  yukiplt_c_fork_callbacks cb{};
+  ForkConfig config{sizeof(ForkConfig),
+                    YUKIPLT_C_FORK_HOST_DISPATCHER,
+                    5000,
+                    &cb,
+                    [](void* ctx, const yukiplt_c_fork_callbacks* callbacks, uint64_t* token) {
+                      *static_cast<yukiplt_c_fork_callbacks*>(ctx) = *callbacks;
+                      *token = 1;
+                      return 0;
+                    },
+                    [](void* ctx, uint64_t) {
+                      *static_cast<yukiplt_c_fork_callbacks*>(ctx) = {};
+                      return 0;
+                    }};
+  ASSERT_TRUE(enable_atfork(config).ok());
+  cb.prepare(cb.context);
+  EXPECT_EQ(fork_phase(YUKIPLT_C_FORK_DRAINING), 0);
+  cb.prepare(cb.context);
+  EXPECT_EQ(fork_phase(YUKIPLT_C_FORK_DRAINING, YUKIPLT_C_FORK_REASON_PROTOCOL), 0);
+  cb.parent(cb.context);
+  EXPECT_EQ(fork_phase(YUKIPLT_C_FORK_DRAINING, YUKIPLT_C_FORK_REASON_PROTOCOL), 0);
+  cb.parent(cb.context);
+  EXPECT_EQ(fork_phase(YUKIPLT_C_FORK_READY), 0);
+  EXPECT_TRUE(disable_atfork().ok());
+}
 }  // namespace
+
+namespace contracts_checks {
+TEST_F(ContractFixture, PrepareCacheUpdateLooksUpUncachedSlotAndResidueBaselinePages) {
+  char r_only[160], exec_map[160];
+  std::snprintf(r_only, sizeof(r_only), "%zx-%zx r--p 00000000 00:00 0\n", first_page, end_page);
+  std::snprintf(exec_map, sizeof(exec_map), "%zx-%zx r-xp 00000000 00:00 0\n", first_page,
+                end_page);
+  MapsCache cache;
+  ASSERT_TRUE(cache.import_text(r_only, std::strlen(r_only)).ok());
+  HookRequest alpha{"alpha", kReplA, &outputs[0]};
+  auto installed = hook_batch_cached(cache, view(), &alpha, 1);
+  ASSERT_TRUE(installed.ok());
+  EXPECT_EQ(cache.import_text(exec_map, std::strlen(exec_map)).code, ErrorCode::kPermissionDenied);
+  ASSERT_TRUE(cache.import_text(r_only, std::strlen(r_only)).ok());
+  fail_restore = EPERM;
+  ASSERT_EQ(unhook_cached(cache, installed.handle).code, ErrorCode::kIndeterminate);
+  EXPECT_EQ(cache.import_text(exec_map, std::strlen(exec_map)).code, ErrorCode::kPermissionDenied);
+  ASSERT_TRUE(cache.import_text(r_only, std::strlen(r_only)).ok());
+  fail_restore = 0;
+  EXPECT_TRUE(unhook_cached(cache, installed.handle).ok());
+}
+}  // namespace contracts_checks

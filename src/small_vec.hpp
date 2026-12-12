@@ -215,6 +215,22 @@ class SmallVecStorage {
   [[nodiscard]] Size capacity() const noexcept { return heap_ ? capacity_ : N; }
   [[nodiscard]] static constexpr Size max_size() noexcept { return kMaxSize; }
 
+ protected:
+  template <
+      typename U = T,
+      std::enable_if_t<std::is_same_v<T, U> && std::is_nothrow_default_constructible_v<U>, int> = 0>
+  [[nodiscard]] Status try_resize(Size n) noexcept(kNoThrowRelocation) {
+    if (n > size_) {
+      const auto status = try_reserve(n);
+      if (status != Status::kOk) return status;
+      std::uninitialized_value_construct_n(data() + size_, n - size_);
+    } else if constexpr (!std::is_trivially_destructible_v<T>) {
+      while (size_ > n) pop_back();
+    }
+    size_ = n;
+    return Status::kOk;
+  }
+
  private:
   static T* allocate(Size n) noexcept {
     if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
@@ -284,7 +300,7 @@ class SmallVecStorage {
       heap_ = std::exchange(other.heap_, nullptr);
       size_ = std::exchange(other.size_, 0);
       capacity_ = other.capacity_;
-    } else {
+    } else if constexpr (N != 0) {
       for (; size_ < other.size_; ++size_) {
         ::new (static_cast<void*>(inline_data() + size_)) T(std::move_if_noexcept(other[size_]));
       }
@@ -306,6 +322,9 @@ class SmallVecStorage {
 template <typename T, std::size_t N = 8>
 class CheckedSmallVec final : public SmallVecStorage<T, N, SmallVecNoExceptions> {
   static_assert(std::is_nothrow_move_constructible_v<T>, "CheckedSmallVec requires noexcept move");
+
+ public:
+  using SmallVecStorage<T, N, SmallVecNoExceptions>::try_resize;
 };
 
 #if defined(__cpp_exceptions)

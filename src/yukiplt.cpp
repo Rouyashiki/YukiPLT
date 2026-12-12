@@ -267,8 +267,9 @@ Error plan_requests(const InspectedImage& img, const HookRequest* reqs, size_t c
   size_t skipped = 0;
   if (Error error = detail::walk_imports(
           img,
-          [](void* context, const detail::ImportView& entry) {
+          [](void* context, const detail::ImportView& entry) noexcept {
             static_cast<NameRequests*>(context)->visit(entry);
+            return Error::Ok();
           },
           &matches, skipped))
     return error;
@@ -2612,13 +2613,10 @@ HookResult hook_batch_named_cached(MapsCache& cache, const NamedImage& image,
     return {admission.error(), HookHandle{}};
   }
 
-  if (image.image.instance_token || image.path.find('\0') != std::string::npos) {
-    Error error = Error::Make(ErrorCode::kInvalidArgument);
-    finish_diagnostic(diagnostic, {}, error);
-    return {error, HookHandle{}};
-  }
   return diagnosed_install(diagnostic,
                            [&](RecoveryDiagnostic* recorded, detail::CauseContext* cause) {
+                             if (Error error = validate_named_image(image, cause))
+                               return HookResult{error, HookHandle{}};
                              return hook_batch_impl(image.image, reqs, count, reports, recorded,
                                                     image.path.c_str(), cause, false, &cache);
                            });
@@ -2646,13 +2644,10 @@ HookResult hook_imports_named_cached(MapsCache& cache, const NamedImage& image,
     return {admission.error(), HookHandle{}};
   }
 
-  if (image.image.instance_token || image.path.find('\0') != std::string::npos) {
-    Error error = Error::Make(ErrorCode::kInvalidArgument);
-    finish_diagnostic(diagnostic, {}, error);
-    return {error, HookHandle{}};
-  }
   return diagnosed_install(diagnostic,
                            [&](RecoveryDiagnostic* recorded, detail::CauseContext* cause) {
+                             if (Error error = validate_named_image(image, cause))
+                               return HookResult{error, HookHandle{}};
                              return hook_imports_impl(image.image, image.path.c_str(), reqs, count,
                                                       reports, recorded, cause, &cache);
                            });
@@ -2681,13 +2676,10 @@ HookResult hook_function_imports_named_cached(MapsCache& cache, const NamedImage
     return {admission.error(), HookHandle{}};
   }
 
-  if (image.image.instance_token || image.path.find('\0') != std::string::npos) {
-    Error error = Error::Make(ErrorCode::kInvalidArgument);
-    finish_diagnostic(diagnostic, {}, error);
-    return {error, HookHandle{}};
-  }
   return diagnosed_install(diagnostic,
                            [&](RecoveryDiagnostic* recorded, detail::CauseContext* cause) {
+                             if (Error error = validate_named_image(image, cause))
+                               return HookResult{error, HookHandle{}};
                              return hook_functions_impl(image.image, image.path.c_str(), reqs,
                                                         count, reports, recorded, cause, &cache);
                            });
@@ -2701,13 +2693,10 @@ HookResult hook_batch_nonnull_named_cached(MapsCache& cache, const NamedImage& i
     return {admission.error(), HookHandle{}};
   }
 
-  if (image.image.instance_token || image.path.find('\0') != std::string::npos) {
-    Error error = Error::Make(ErrorCode::kInvalidArgument);
-    finish_diagnostic(diagnostic, {}, error);
-    return {error, HookHandle{}};
-  }
   return diagnosed_install(diagnostic,
                            [&](RecoveryDiagnostic* recorded, detail::CauseContext* cause) {
+                             if (Error error = validate_named_image(image, cause))
+                               return HookResult{error, HookHandle{}};
                              return hook_batch_impl(image.image, reqs, count, reports, recorded,
                                                     image.path.c_str(), cause, true, &cache);
                            });

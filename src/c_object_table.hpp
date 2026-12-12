@@ -12,8 +12,9 @@
 #include <new>
 #include <utility>
 
-#include "checked_shared.hpp"
+#include "checked_lock.hpp"
 #include "yukiplt.hpp"
+#include "yukiplt/detail/checked_shared.hpp"
 
 namespace yukiplt::detail::c_objects {
 enum class Kind {
@@ -51,9 +52,10 @@ class ObjectTable {
     }
   }
 
-  Result<uint64_t> publish(CheckedShared<Object> object) {
+  Result<uint64_t> publish(CheckedShared<Object> object) noexcept {
     if (!object) return Error::Make(ErrorCode::kOutOfMemory);
-    std::lock_guard<std::mutex> lock(mutex_);
+    CheckedLock lock(mutex_);
+    if (Error error = lock.error()) return error;
     // Never reuse a generation, including after a failed allocation.
     uint64_t token;
     do {
@@ -77,20 +79,26 @@ class ObjectTable {
     return token;
   }
 
-  CheckedShared<Object> acquire(uint64_t token, Kind kind) {
-    if (!token) return {};
-    std::lock_guard<std::mutex> lock(mutex_);
+  [[nodiscard]] Result<CheckedShared<Object>> acquire(uint64_t token, Kind kind) noexcept {
+    if (!token) return Error::Make(ErrorCode::kInvalidArgument);
+    CheckedLock lock(mutex_);
+    if (Error error = lock.error()) return error;
     Node** link = find(token, kind);
-    return link ? (*link)->object : nullptr;
+    if (!link) return Error::Make(ErrorCode::kInvalidArgument);
+    auto lease = (*link)->object;
+    if (!lease) return Error::Make(ErrorCode::kOutOfBounds);
+    return lease;
   }
 
-  Error destroy(uint64_t& token, Kind kind) {
+  Error destroy(uint64_t& token, Kind kind) noexcept {
     if (!token) return Error::Ok();
     auto lease = acquire(token, kind);
-    if (!lease || !lease->can_destroy()) return Error::Make(ErrorCode::kInvalidArgument);
+    if (!lease) return lease.error();
+    if (!lease.value()->can_destroy()) return Error::Make(ErrorCode::kInvalidArgument);
     std::unique_ptr<Node> retired;
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      CheckedLock lock(mutex_);
+      if (Error error = lock.error()) return error;
       Node** link = find(token, kind);
       if (!link) return Error::Make(ErrorCode::kInvalidArgument);
       retired.reset(*link);
@@ -151,6 +159,10 @@ class ObjectTable {
   size_t capacity_ = 0;
   size_t size_ = 0;
 };
+
+Result<uint64_t> publish(CheckedShared<Object> object) noexcept;
+Result<CheckedShared<Object>> acquire(uint64_t token, Kind kind) noexcept;
+Error destroy(uint64_t& token, Kind kind) noexcept;
 }  // namespace yukiplt::detail::c_objects
 
 #endif  // YUKIPLT_C_OBJECT_TABLE_HPP_

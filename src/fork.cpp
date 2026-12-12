@@ -5,10 +5,16 @@
 #include <cerrno>
 #include <climits>
 
+#include "checked_lock.hpp"
 #include "common.hpp"
 #include "maps_cache.hpp"
-#include "memory.hpp"
-#include "registry.hpp"
+#include "registry_access.hpp"
+#include "sdk_compat.hpp"
+
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Fork coordination must be compiled with -fno-exceptions"
+#endif
+
 #if defined(__linux__)
 #include <linux/futex.h>
 #include <pthread.h>
@@ -22,6 +28,7 @@
 namespace yukiplt::detail {
 namespace {
 static_assert(std::atomic<unsigned>::is_always_lock_free);
+static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<unsigned> owner{0}, phase{0}, reason{0}, mode{0}, generation{0}, active{0};
 std::atomic<bool> manual{false};
 std::atomic<unsigned> timeout_ms{5000};
@@ -46,10 +53,12 @@ std::atomic_flag control_lock = ATOMIC_FLAG_INIT;
 OperationGuard* operations = nullptr;
 ForkConfig configuration{};
 uint64_t subscription = 0;
+unsigned in_flight_forks = 0;
 bool native_registered = false;
-unsigned cycle_backend = 0;
-bool rejected_before_cycle = false;
-unsigned cycle_reason = 0;
+std::atomic<unsigned> cycle_backend{0};
+std::atomic<bool> rejected_before_cycle{false};
+std::atomic<bool> cycle_ready{false};
+std::atomic<unsigned> cycle_reason{0};
 unsigned current_pid() noexcept {
 #if defined(__linux__)
   return static_cast<unsigned>(getpid());
@@ -116,35 +125,57 @@ void prepare(void* backend) noexcept {
   if (mode.load() != requested) return;
   const uint64_t start = now_ns();
   const uint64_t deadline = start + static_cast<uint64_t>(timeout_ms.load()) * 1000000;
-  const unsigned previous = phase.exchange(YUKIPLT_C_FORK_DRAINING);
-  cycle_backend = requested;
-  cycle_reason = 0;
-  rejected_before_cycle = previous == YUKIPLT_C_FORK_REJECTED;
   {
     ListLock lock(deadline);
     if (mode.load() != requested) {
-      cycle_backend = 0;
-      phase.store(previous);
       errno = saved;
       return;
     }
-    if (configuring.load() || (lock.held && start && previous == YUKIPLT_C_FORK_DRAINING)) {
-      cycle_reason = YUKIPLT_C_FORK_REASON_PROTOCOL;
-    } else if (!lock.held || !start) {
-      cycle_reason = YUKIPLT_C_FORK_REASON_TIMEOUT;
-    } else if (rejected_before_cycle) {
-      cycle_reason = reason.load();
-    } else if (admitted(current_thread())) {
-      cycle_reason = YUKIPLT_C_FORK_REASON_REENTRY;
+    unsigned local_reason = 0;
+    if (!lock.held) {
+      const unsigned previous = phase.exchange(YUKIPLT_C_FORK_DRAINING);
+      unsigned zero = 0;
+      if (cycle_backend.compare_exchange_strong(zero, requested)) {
+        rejected_before_cycle.store(previous == YUKIPLT_C_FORK_REJECTED);
+      }
+      cycle_ready.store(false);
+      local_reason = YUKIPLT_C_FORK_REASON_TIMEOUT;
+    } else {
+      ++in_flight_forks;
+      if (in_flight_forks == 1) {
+        const unsigned previous = phase.exchange(YUKIPLT_C_FORK_DRAINING);
+        cycle_backend.store(requested);
+        rejected_before_cycle.store(previous == YUKIPLT_C_FORK_REJECTED);
+        cycle_reason.store(0);
+        cycle_ready.store(false);
+      } else {
+        cycle_ready.store(false);
+        local_reason = YUKIPLT_C_FORK_REASON_PROTOCOL;
+      }
+      const unsigned recorded_owner = owner.load();
+      if (local_reason == 0) {
+        if (recorded_owner != 0 && recorded_owner != current_pid()) {
+          local_reason = YUKIPLT_C_FORK_REASON_PROTOCOL;
+        } else if (configuring.load()) {
+          local_reason = YUKIPLT_C_FORK_REASON_PROTOCOL;
+        } else if (!start) {
+          local_reason = YUKIPLT_C_FORK_REASON_TIMEOUT;
+        } else if (rejected_before_cycle.load()) {
+          local_reason = reason.load();
+        } else if (admitted(current_thread())) {
+          local_reason = YUKIPLT_C_FORK_REASON_REENTRY;
+        }
+      }
     }
+    if (local_reason) cycle_reason.store(local_reason);
   }
 #if defined(__linux__)
-  while (!cycle_reason) {
+  while (!cycle_reason.load()) {
     unsigned count = active.load(std::memory_order_acquire);
     if (!count) break;
     const uint64_t now = now_ns();
     if (!now || now >= deadline) {
-      cycle_reason = YUKIPLT_C_FORK_REASON_TIMEOUT;
+      cycle_reason.store(YUKIPLT_C_FORK_REASON_TIMEOUT);
       break;
     }
     const uint64_t remaining = deadline - now;
@@ -153,23 +184,42 @@ void prepare(void* backend) noexcept {
     syscall(SYS_futex, &active, FUTEX_WAIT_PRIVATE, count, &timeout, nullptr, 0);
   }
 #endif
-  if (!cycle_reason && !Registry::instance().fork_clean())
-    cycle_reason = YUKIPLT_C_FORK_REASON_RECOVERY;
-  reason.store(cycle_reason);
+  if (!cycle_reason.load() && !registry_fork_clean())
+    cycle_reason.store(YUKIPLT_C_FORK_REASON_RECOVERY);
+  {
+    ListLock lock;
+    if (cycle_backend.load() == requested && in_flight_forks == 1 && !cycle_reason.load()) {
+      cycle_ready.store(true);
+    } else {
+      cycle_ready.store(false);
+    }
+    reason.store(cycle_reason.load());
+  }
   errno = saved;
 }
 void parent(void* backend) noexcept {
   const int saved = errno;
-  if (cycle_backend == reinterpret_cast<uintptr_t>(backend)) {
-    // A rejected child stays rejected even if it attempts another fork.
-    phase.store(rejected_before_cycle ? YUKIPLT_C_FORK_REJECTED : YUKIPLT_C_FORK_READY);
-    cycle_backend = 0;
+  const unsigned requested = static_cast<unsigned>(reinterpret_cast<uintptr_t>(backend));
+  {
+    ListLock lock;
+    if (cycle_backend.load() == requested) {
+      if (in_flight_forks > 0) --in_flight_forks;
+      if (in_flight_forks == 0) {
+        cycle_ready.store(false);
+        const bool was_rejected = rejected_before_cycle.load();
+        if (!was_rejected) reason.store(0);
+        // A rejected child stays rejected even if it attempts another fork.
+        phase.store(was_rejected ? YUKIPLT_C_FORK_REJECTED : YUKIPLT_C_FORK_READY);
+        cycle_backend.store(0);
+      }
+    }
   }
   errno = saved;
 }
 void child(void* backend) noexcept {
   const int saved = errno;
-  if (cycle_backend == reinterpret_cast<uintptr_t>(backend)) {
+  const unsigned requested = static_cast<unsigned>(reinterpret_cast<uintptr_t>(backend));
+  if (cycle_backend.load() == requested) {
     // Only fixed control storage is accessed, including on a failed drain.
     list_lock.clear(std::memory_order_release);
     control_lock.clear(std::memory_order_release);
@@ -177,13 +227,19 @@ void child(void* backend) noexcept {
     operations = nullptr;
     active.store(0);
     token_readers.store(0);
+    in_flight_forks = 0;
+    const bool ready = cycle_ready.load();
+    cycle_ready.store(false);
     owner.store(current_pid());
     unsigned next = generation.load() + 1;
-    if (!next) cycle_reason = YUKIPLT_C_FORK_REASON_PROTOCOL;
+    unsigned child_reason = cycle_reason.load();
+    if (!ready && !child_reason) child_reason = YUKIPLT_C_FORK_REASON_PROTOCOL;
+    if (!next) child_reason = YUKIPLT_C_FORK_REASON_PROTOCOL;
+    cycle_reason.store(child_reason);
     generation.store(next);
-    reason.store(cycle_reason);
-    phase.store(cycle_reason ? YUKIPLT_C_FORK_REJECTED : YUKIPLT_C_FORK_READY);
-    cycle_backend = 0;
+    reason.store(child_reason);
+    phase.store(child_reason ? YUKIPLT_C_FORK_REJECTED : YUKIPLT_C_FORK_READY);
+    cycle_backend.store(0);
   }
   errno = saved;
 }
@@ -235,6 +291,10 @@ OperationGuard::OperationGuard() noexcept {
   }
   thread = current_thread();
   ListLock lock;
+  if (manual.load(std::memory_order_acquire)) {
+    error_ = Error::Make(ErrorCode::kInvalidArgument);
+    return;
+  }
   if (admitted(thread)) return;
   if (phase.load() == YUKIPLT_C_FORK_DRAINING || configuring.load()) {
     error_ = Error::Make(ErrorCode::kForkInProgress);
@@ -307,61 +367,62 @@ Error enable_atfork(const ForkConfig& input) noexcept {
   }
   ConfigurationWindow window;
   if (!window.held) return Error::Make(ErrorCode::kForkInProgress);
-  try {
-    if (auto e = initialize_c_store()) return e;
-    (void)op_mutex();
-    auto& registry = Registry::instance();
-    if (!page_size() || !registry.salt_ready()) return Error::Make(ErrorCode::kUnsupportedFormat);
-    configuration = next;
-    timeout_ms.store(next.timeout_ms);
-    int error = 0;
+  if (auto e = initialize_c_store()) return e;
+  (void)op_mutex();
+  const bool ready = registry_ready();
+  if (!page_size() || !ready) return Error::Make(ErrorCode::kUnsupportedFormat);
+  configuration = next;
+  timeout_ms.store(next.timeout_ms);
+  int error = 0;
 #if defined(__linux__)
-    error = pthread_key_create(&token_key, nullptr);
-    if (error) return Error::Sys(ErrorCode::kOutOfMemory, error);
+  error = pthread_key_create(&token_key, nullptr);
+  if (error) return Error::Sys(ErrorCode::kOutOfMemory, error);
 #endif
-    struct RegistrationRollback {
-      bool committed = false;
-      ~RegistrationRollback() {
-        if (committed) return;
-        mode.store(0);
+  struct RegistrationRollback {
+    bool committed = false;
+    ~RegistrationRollback() {
+      if (committed) return;
+      mode.store(0);
 #if defined(__linux__)
-        (void)pthread_key_delete(token_key);
+      (void)pthread_key_delete(token_key);
 #endif
-      }
-    } registration;
-    // A selected callback must repair child control state even before enable returns.
-    mode.store(next.mode);
-    if (next.mode == YUKIPLT_C_FORK_NATIVE) {
-#if defined(__linux__)
-      if (!native_registered) {
-        error = pthread_atfork(native_prepare, native_parent, native_child);
-        if (!error) native_registered = true;
-      }
-#else
-      return Error::Make(ErrorCode::kUnsupportedFormat);
-#endif
-    } else {
-      yukiplt_c_fork_callbacks callbacks{prepare, parent, child,
-                                         reinterpret_cast<void*>(YUKIPLT_C_FORK_HOST_DISPATCHER)};
-      error = next.subscribe(next.context, &callbacks, &subscription);
     }
-    if (error) return Error::Sys(ErrorCode::kInvalidArgument, error);
+  } registration;
+  // A selected callback must repair child control state even before enable returns.
+  mode.store(next.mode);
+  if (next.mode == YUKIPLT_C_FORK_NATIVE) {
 #if defined(__linux__)
-    tokens_enabled.store(true);
+    if (!native_registered) {
+      error = pthread_atfork(native_prepare, native_parent, native_child);
+      if (!error) native_registered = true;
+    }
+#else
+    return Error::Make(ErrorCode::kUnsupportedFormat);
 #endif
-    registration.committed = true;
-    return Error::Ok();
-  } catch (...) {
-    return current_exception_error();
+  } else {
+    yukiplt_c_fork_callbacks callbacks{prepare, parent, child,
+                                       reinterpret_cast<void*>(YUKIPLT_C_FORK_HOST_DISPATCHER)};
+    if (Error e = subscribe_dispatcher(next, callbacks, subscription)) return e;
   }
+  if (error) return Error::Sys(ErrorCode::kInvalidArgument, error);
+#if defined(__linux__)
+  tokens_enabled.store(true);
+#endif
+  registration.committed = true;
+  return Error::Ok();
 }
 Error disable_atfork() noexcept {
   using namespace detail;
   Control control;
   if (!control.held || phase.load() == YUKIPLT_C_FORK_DRAINING)
     return Error::Make(ErrorCode::kForkInProgress);
-  if (manual.load() || owner.load() != current_pid())
-    return Error::Make(ErrorCode::kInvalidArgument);
+  const unsigned pid = current_pid();
+  if (owner.load() == 0) {
+    unsigned empty = 0;
+    owner.compare_exchange_strong(empty, pid);
+  }
+  if (owner.load() != pid) return Error::Make(ErrorCode::kForkChildUnavailable);
+  if (manual.load()) return Error::Make(ErrorCode::kInvalidArgument);
   if (!mode.load()) return Error::Ok();
   ConfigurationWindow window;
   if (!window.held) return Error::Make(ErrorCode::kForkInProgress);
@@ -372,19 +433,16 @@ Error disable_atfork() noexcept {
       if (!removed) tokens_enabled.store(true);
     }
   } resume;
+  {
+    ListLock lock;
+    if (phase.load() == YUKIPLT_C_FORK_DRAINING) return Error::Make(ErrorCode::kForkInProgress);
+  }
   if (mode.load() == YUKIPLT_C_FORK_HOST_DISPATCHER) {
-    int error;
-    try {
-      error = configuration.unsubscribe_and_drain(configuration.context, subscription);
-    } catch (...) {
-      return current_exception_error();
-    }
-    if (error) return Error::Sys(ErrorCode::kInvalidArgument, error);
+    if (Error e = unsubscribe_dispatcher(configuration, subscription)) return e;
     subscription = 0;
   }
   {
     ListLock lock;
-    if (phase.load() == YUKIPLT_C_FORK_DRAINING) return Error::Make(ErrorCode::kForkInProgress);
     mode.store(0);
   }
 #if defined(__linux__)
@@ -408,33 +466,42 @@ Error fork_status(ForkStatus& out) noexcept {
 }
 Error prepare_fork() noexcept {
   using namespace detail;
+  Control control;
+  if (!control.held) return Error::Make(ErrorCode::kForkInProgress);
   if (mode.load()) return Error::Make(ErrorCode::kInvalidArgument);
   if (auto e = process_entry()) return e;
-  try {
-    if (auto e = initialize_c_store()) return e;
-    std::lock_guard<std::mutex> lock(op_mutex());
-    auto& registry = Registry::instance();
-    if (!page_size() || !registry.salt_ready()) return Error::Make(ErrorCode::kUnsupportedFormat);
-    if (!registry.fork_clean()) return Error::Make(ErrorCode::kIndeterminate);
-    manual.store(true);
-    return Error::Ok();
-  } catch (...) {
-    return current_exception_error();
-  }
+  ConfigurationWindow window;
+  if (!window.held) return Error::Make(ErrorCode::kForkInProgress);
+  if (auto e = initialize_c_store()) return e;
+  CheckedLock lock(op_mutex());
+  if (Error e = lock.error()) return e;
+  const bool ready = registry_ready();
+  if (!page_size() || !ready) return Error::Make(ErrorCode::kUnsupportedFormat);
+  if (!registry_fork_clean()) return Error::Make(ErrorCode::kIndeterminate);
+  manual.store(true, std::memory_order_release);
+  return Error::Ok();
 }
 Error after_fork_parent() noexcept {
-  if (detail::mode.load() || !detail::manual.load() ||
-      detail::owner.load() != detail::current_pid())
+  using namespace detail;
+  Control control;
+  if (!control.held) return Error::Make(ErrorCode::kForkInProgress);
+  ListLock lock;
+  if (mode.load() || !manual.load() || owner.load() != current_pid())
     return Error::Make(ErrorCode::kInvalidArgument);
-  detail::manual.store(false);
+  manual.store(false, std::memory_order_release);
   return Error::Ok();
 }
 Error after_fork_child() noexcept {
-  if (detail::mode.load() || !detail::manual.load() ||
-      detail::owner.load() == detail::current_pid())
+  using namespace detail;
+  if (mode.load() || !manual.load() || owner.load() == current_pid())
     return Error::Make(ErrorCode::kInvalidArgument);
-  detail::owner.store(detail::current_pid());
-  detail::manual.store(false);
+  list_lock.clear(std::memory_order_release);
+  control_lock.clear(std::memory_order_release);
+  configuring.store(false);
+  operations = nullptr;
+  active.store(0);
+  owner.store(current_pid());
+  manual.store(false, std::memory_order_release);
   return Error::Ok();
 }
 }  // namespace yukiplt

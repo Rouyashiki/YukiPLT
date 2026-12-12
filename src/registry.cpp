@@ -4,90 +4,15 @@
 #include "registry.hpp"
 
 #include <algorithm>
-#include <cerrno>
 #include <stdexcept>
 
-#include "maps_cache.hpp"
-
-#if defined(__linux__) || defined(__ANDROID__)
-#include <fcntl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#elif defined(_WIN32)
-
-// clang-format off
-#include <windows.h>
-#include <bcrypt.h>
-// clang-format on
-#pragma comment(lib, "bcrypt")
-#endif
-
 #include "common.hpp"
+#include "maps_cache.hpp"
 #include "memory.hpp"
+#include "random_word.hpp"
+#include "registry_access.hpp"
 
 namespace yukiplt::detail {
-
-namespace {
-#if defined(__linux__) || defined(__ANDROID__)
-// The kernel CSPRNG through its device node.  Used only when getrandom(2) does
-// not exist (Linux < 3.17, as on old API 23 emulator kernels): it is the same
-// system random source, not a weaker fallback.  Returns 0 or an errno value.
-int read_urandom(unsigned char* bytes, size_t size) noexcept {
-  int fd;
-  do {
-    fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-  } while (fd < 0 && errno == EINTR);
-  if (fd < 0) return errno;
-  size_t filled = 0;
-  int error = 0;
-  while (filled < size) {
-    const ssize_t n = read(fd, bytes + filled, size - filled);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      error = errno;
-      break;
-    }
-    if (n == 0) {
-      error = EIO;
-      break;
-    }
-    filled += static_cast<size_t>(n);
-  }
-  close(fd);
-  return error;
-}
-#endif
-
-// Use kernel randomness; fall back to /dev/urandom only for ENOSYS.
-// The syscall supports bionic before API 28. No predictable salt fallback.
-int draw_salt(uint64_t& out) noexcept {
-#if defined(__linux__) || defined(__ANDROID__)
-  unsigned char* bytes = reinterpret_cast<unsigned char*>(&out);
-#if defined(SYS_getrandom)
-  size_t filled = 0;
-  while (filled < sizeof(out)) {
-    const long n = syscall(SYS_getrandom, bytes + filled, sizeof(out) - filled, 0);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      if (errno == ENOSYS && filled == 0) break;
-      return errno;
-    }
-    filled += static_cast<size_t>(n);
-  }
-  if (filled == sizeof(out)) return 0;
-#endif
-  return read_urandom(bytes, sizeof(out));
-#elif defined(_WIN32)
-  return BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&out), sizeof(out),
-                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0
-             ? 0
-             : EIO;
-#else
-  (void)out;
-  return ENOSYS;
-#endif
-}
-}  // namespace
 
 Registry::Registry() noexcept {
   uint64_t salt = 0;
@@ -104,7 +29,7 @@ Registry::Registry() noexcept {
   salt_ready_ = true;
 }
 
-Registry& Registry::instance() {
+Registry& Registry::instance() noexcept {
   // Never destroyed: a HookHandle (or a thread) may call in after static
   // destructors have begun.
   static NoDestructor<Registry> reg;
@@ -581,15 +506,23 @@ Error Registry::check_cache(uint64_t id, const MapsCacheState* cache) const noex
   }
   return Error::Ok();
 }
-Error Registry::bind_cache(uint64_t id, const std::shared_ptr<MapsCacheState>& cache) {
+Error Registry::bind_cache(uint64_t id, const MapsCacheOwner& cache) {
   auto* record = resolve(id);
   if (!record || !cache || cache->invalid) return Error::Make(ErrorCode::kInvalidArgument);
-  if (record->cache && record->cache != cache) return Error::Make(ErrorCode::kInvalidArgument);
-  if (record->cache == cache) return Error::Ok();
+  if (record->cache && record->cache.get() != cache.get())
+    return Error::Make(ErrorCode::kInvalidArgument);
+  if (record->cache.get() == cache.get()) return Error::Ok();
   if (record->state != GroupState::kPrepared &&
       (record->state != GroupState::kInstalled || !record->residue.empty()))
     return Error::Make(ErrorCode::kInvalidArgument);
+  auto held = cache;
+  if (!held) return Error::Make(ErrorCode::kOutOfBounds);
   const size_t ps = cache->page_size;
+  struct PendingCacheEntry {
+    uintptr_t page;
+    VmaInfo vma;
+  };
+  CheckedSmallVec<PendingCacheEntry, 8> to_add;
   for (const auto& slot : record->slots) {
     const uintptr_t page = slot.address & ~(static_cast<uintptr_t>(ps) - 1);
     size_t i = page_find(page);
@@ -597,9 +530,30 @@ Error Registry::bind_cache(uint64_t id, const std::shared_ptr<MapsCacheState>& c
       return Error::Make(ErrorCode::kInvalidArgument);
     VmaInfo vma;
     if (Error e = cache->lookup(page, vma)) return e;
-    if (Error e = cache->remember_page(page, vma)) return e;
+    if (cache->pages.find(page) == cache->pages.end()) {
+      bool duplicate = false;
+      for (const auto& pending : to_add) {
+        if (pending.page == page) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        const auto status = to_add.try_push_back(PendingCacheEntry{page, vma});
+        if (status != SmallVecStatus::kOk) {
+          return Error::Make(status == SmallVecStatus::kOutOfMemory ? ErrorCode::kOutOfMemory
+                                                                    : ErrorCode::kOutOfBounds);
+        }
+      }
+    }
   }
-  record->cache = cache;
+  for (size_t inserted = 0; inserted != to_add.size(); ++inserted) {
+    if (Error e = cache->remember_page(to_add[inserted].page, to_add[inserted].vma)) {
+      for (size_t j = 0; j != inserted; ++j) (void)cache->pages.erase(to_add[j].page);
+      return e;
+    }
+  }
+  record->cache = std::move(held);
   // Preserve cache validation/invalidation across the restore lock handoff.
   // The forgotten image has already relinquished its page index entries.
   if (record->image.invalidated) return Error::Ok();
@@ -622,7 +576,8 @@ bool Registry::cache_bound(const MapsCacheState* cache) const noexcept {
     if (record.in_use && record.cache.get() == cache) return true;
   return false;
 }
-Error Registry::prepare_cache_update(const MapsCacheState* cache, MapsCacheState& next) const {
+Error Registry::prepare_cache_update(const MapsCacheState* cache,
+                                     MapsCacheState& next) const noexcept {
   if (free_list_.size() == records_.size()) return Error::Ok();
   for (const auto& record : records_) {
     if (!record.in_use || record.image.invalidated) continue;
@@ -641,13 +596,14 @@ Error Registry::prepare_cache_update(const MapsCacheState* cache, MapsCacheState
     }
     for (const auto& slot : record.slots) {
       VmaInfo vma;
-      if (Error e = next.lookup(slot.address & ~(uintptr_t(next.page_size) - 1), vma)) return e;
+      if (Error e = next.lookup(slot.address & ~(uintptr_t(next.page_size) - 1), vma, true))
+        return e;
       if (!vma.readable || vma.executable || vma.shared)
         return Error::Make(ErrorCode::kPermissionDenied);
     }
     for (const auto& page : record.residue) {
       VmaInfo vma;
-      if (Error e = next.lookup(page.page, vma)) return e;
+      if (Error e = next.lookup(page.page, vma, true)) return e;
       int prot = prot_of(vma);
       if (prot != page.original_prot && prot != (page.original_prot | kProtWrite))
         return Error::Make(ErrorCode::kPermissionDenied);
@@ -673,5 +629,14 @@ void Registry::invalidate_cache(uint64_t id) noexcept {
     auto it = record->cache->pages.find(page);
     if (it != record->cache->pages.end()) it->second.invalid = true;
   }
+}
+
+bool registry_ready() noexcept { return Registry::instance().salt_ready(); }
+bool registry_fork_clean() noexcept { return Registry::instance().fork_clean(); }
+bool cache_bound(const MapsCacheState* state) noexcept {
+  return Registry::instance().cache_bound(state);
+}
+Error prepare_cache_update(const MapsCacheState* current, MapsCacheState& next) noexcept {
+  return Registry::instance().prepare_cache_update(current, next);
 }
 }  // namespace yukiplt::detail

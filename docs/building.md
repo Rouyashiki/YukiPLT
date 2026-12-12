@@ -99,14 +99,30 @@ target's `LINKER_LANGUAGE` to `CXX`.
 
 For source embedding, include `cmake/YukiPLTSources.cmake` in the directory
 that creates the target and use its `YUKIPLT_SOURCES` list. The manifest sets
-`-fno-exceptions` for `elf.cpp` and `maps_snapshot.cpp`. If a parent directory
-includes the manifest, call `yukiplt_configure_parsers()` in the target directory
+`-fno-exceptions` for `elf.cpp`, `maps_snapshot.cpp`, `maps_cache.cpp`,
+`fork.cpp`, `imports.cpp`, `c_store.cpp` and `c_metadata_rows.cpp`. The last two files own
+the C handle table and immutable result storage in both build modes.
+The ELF import parser uses borrowed text and checked scratch storage.
+Public C++ result materialization and callback handling in `import_results.cpp`
+still require exceptions. If a parent directory includes the manifest, call
+`yukiplt_configure_parsers()` in the target directory
 to apply these source properties there. Other SDK sources still require exceptions.
 Compile implementation sources as C++17 without language
 extensions, with PIC, `YUKIPLT_STATIC=1`, hidden default/inline visibility and
 the public include directory. Define `YUKIPLT_STATIC` in caller translation
 units too. Supply the same runtime and system dependencies as the library
 target. Do not also link a second copy of the archive into that host.
+
+The default SDK retains the public C++ shared owner and contains exceptions
+from dispatcher callbacks in `sdk_compat.cpp`. For a private Linux or Android static
+build, `YUKIPLT_EMBEDDED=ON` selects checked ownership and omits this file.
+Both dispatcher callbacks must return an error code without throwing in
+this build. Other implementation files still require exception support.
+The CMake target propagates `YUKIPLT_EMBEDDED=1` to every consumer. When
+embedding sources directly, set the CMake option before including the
+manifest and propagate the same definition to the target and its callers.
+Keep all translation units using the C++ header in the same mode, including
+those that only move or destroy a cache.
 
 Static hosts must localize implementation and archive symbols at final link
 and keep the owning code alive through recovery and quiescence. Before unloading,
@@ -119,10 +135,11 @@ unloadable static runtime before unloading its host. The core
 rejects hooks into the entire image that contains its implementation, including
 an embedding host. Shared-library hardening flags are not propagated to hosts.
 
-Implementation sources are grouped by responsibility: `elf.cpp` validates ELF
-metadata and resolves hashes; `imports.cpp` decodes relocations, versions and
-explicit candidates; `memory.cpp` owns live maps, page protections and slot
-transactions; `registry.cpp` owns claims and recovery state. `yukiplt.cpp`
+`elf.cpp` validates ELF metadata and resolves hashes. `imports.cpp` decodes
+relocations and versions into borrowed views. `import_results.cpp` produces
+owned SDK results and explicit candidates. `memory.cpp` owns live maps,
+page protections and slot transactions. `registry.cpp` owns claims and
+recovery state. `yukiplt.cpp`
 coordinates public operations and diagnostics, `session.cpp` discovers images
 and manages plans/sessions, and `rules.cpp` manages refresh and loader
 notifications. The C boundary has separate operation/token, metadata, session

@@ -82,12 +82,12 @@ class Registry {
   static_assert(((uint64_t{kIndexLimit - 1} | kSaltMask) & kIndexLimit) == 0);
   static_assert((kInvalidId & kIndexLimit) != 0);
 
-  static Registry& instance();
+  static Registry& instance() noexcept;
   Error check_cache(uint64_t id, const MapsCacheState* cache) const noexcept;
-  Error bind_cache(uint64_t id, const std::shared_ptr<MapsCacheState>& cache);
+  Error bind_cache(uint64_t id, const MapsCacheOwner& cache);
   CachedPage* cached_page(uintptr_t page) noexcept;
   bool cache_bound(const MapsCacheState* cache) const noexcept;
-  Error prepare_cache_update(const MapsCacheState* cache, MapsCacheState& next) const;
+  Error prepare_cache_update(const MapsCacheState* cache, MapsCacheState& next) const noexcept;
   bool page_pending(uintptr_t page) const noexcept;
   bool fork_clean() const noexcept;
   void invalidate_cache(uint64_t id) noexcept;
@@ -178,7 +178,7 @@ class Registry {
     SmallVec<uintptr_t, 2> pages;
     SmallVec<PageResidueRecord, 2> residue;
     RecoveryDiagnostic diagnostic;
-    std::shared_ptr<MapsCacheState> cache;
+    MapsCacheOwner cache;
   };
 
   static bool is_live(GroupState /*s*/) noexcept { return true; }  // all stored states are live

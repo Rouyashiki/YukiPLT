@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <string_view>
+#include <type_traits>
 
 #include "c_object_table.hpp"
 #include "common.hpp"
@@ -17,21 +18,33 @@ template <Kind K>
 struct TypedObject : Object {
   TypedObject() noexcept : Object(K) {}
 };
-Result<uint64_t> publish(CheckedShared<Object> object);
-CheckedShared<Object> acquire(uint64_t token, Kind kind);
-Error destroy(uint64_t& token, Kind kind);
 struct CacheObject final : TypedObject<Kind::kMapsCache> {
   MapsCache value;
   bool can_destroy() const noexcept override { return !value.has_bindings(); }
 };
-inline CheckedShared<CacheObject> get_cache(const yukiplt_c_maps_cache* cache) {
-  return cache ? static_pointer_cast<CacheObject>(acquire(cache->token, Kind::kMapsCache))
-               : nullptr;
+template <typename T, typename H>
+Result<CheckedShared<T>> get(const H* handle, Kind kind) noexcept {
+  if (!handle) return Error::Make(ErrorCode::kInvalidArgument);
+  auto object = acquire(handle->token, kind);
+  if (!object) return object.error();
+  auto typed = static_pointer_cast<T>(object.value());
+  if (!typed) return Error::Make(ErrorCode::kOutOfBounds);
+  return typed;
+}
+inline Result<CheckedShared<CacheObject>> get_cache(const yukiplt_c_maps_cache* cache) noexcept {
+  return get<CacheObject>(cache, Kind::kMapsCache);
 }
 inline yukiplt_c_error converted(Error e) noexcept {
   return {static_cast<uint32_t>(e.code), e.sys_errno};
 }
 inline Error invalid() noexcept { return Error::Make(ErrorCode::kInvalidArgument); }
+template <typename F>
+yukiplt_c_error checked_boundary(F&& call) noexcept {
+  static_assert(std::is_nothrow_invocable_r_v<Error, F&>);
+  if (Error e = process_entry()) return converted(e);
+  return converted(call());
+}
+#if defined(__cpp_exceptions)
 template <typename F>
 yukiplt_c_error boundary(F&& call, CauseContext* cause = nullptr) noexcept {
   if (Error e = process_entry()) return converted(e);
@@ -41,6 +54,7 @@ yukiplt_c_error boundary(F&& call, CauseContext* cause = nullptr) noexcept {
     return converted(current_exception_error(ExceptionOrigin::kInternal, cause));
   }
 }
+#endif
 inline ImageView image(const yukiplt_c_image& v) noexcept {
   return {v.load_bias, static_cast<const NativeElfPhdr*>(v.program_headers), v.program_header_count,
           v.instance_token};
@@ -117,8 +131,8 @@ inline yukiplt_c_import_record copy_import(RecordView v, char* text, size_t& off
     r.version_hidden = v.version->hidden;
     r.version_source = static_cast<uint32_t>(v.version->source);
   }
-  r.relocation_source =
-      v.function ? static_cast<uint32_t>(v.function->source) : YUKIPLT_C_RELOC_SOURCE_JMPREL;
+  r.relocation_source = v.function ? static_cast<uint32_t>(v.function->source)
+                                   : static_cast<uint32_t>(YUKIPLT_C_RELOC_SOURCE_JMPREL);
   r.relocation_type = v.function ? v.function->relocation_type : YUKIPLT_RELOC_JUMP_SLOT;
   r.symbol_type = v.function ? v.function->symbol_type : 0;
 

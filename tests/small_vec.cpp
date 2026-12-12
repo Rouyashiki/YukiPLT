@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <new>
 #include <type_traits>
@@ -39,6 +40,7 @@ struct Value {
 };
 
 struct Selective {
+  Selective() noexcept(false);
   explicit Selective(int n) noexcept : value(n) {}
   explicit Selective(std::nullptr_t) noexcept(false);
   Selective(const Selective&) noexcept(false);
@@ -61,6 +63,8 @@ template <typename Vec>
 using CopyElement = decltype(std::declval<Vec&>().try_push_back(std::declval<const Vec&>()[0]));
 template <typename Vec>
 using Append = decltype(std::declval<Vec&>().try_append(nullptr, 0));
+template <typename Vec>
+using Resize = decltype(std::declval<Vec&>().try_resize(1));
 
 using Checked = CheckedSmallVec<Selective, 1>;
 static_assert(!std::is_copy_constructible_v<Checked> && !std::is_copy_assignable_v<Checked>);
@@ -69,6 +73,8 @@ static_assert(std::is_nothrow_move_constructible_v<Checked> &&
 static_assert(noexcept(std::declval<Checked&>().try_emplace_back(1)));
 static_assert(noexcept(std::declval<Checked&>().try_reserve(1)));
 static_assert(noexcept(std::declval<Checked&>().try_push_back(Selective(1))));
+static_assert(noexcept(std::declval<CheckedSmallVec<int>&>().try_resize(1)));
+static_assert(!kSupports<Checked, Resize> && !kSupports<CheckedSmallVec<Value>, Resize>);
 static_assert(!kSupports<Checked, Reserve> && !kSupports<Checked, EmplaceNull>);
 static_assert(!kSupports<Checked, CopyFrom> && !kSupports<Checked, CopyElement> &&
               !kSupports<Checked, Append>);
@@ -89,6 +95,70 @@ void exercise_checked_construction() {
   assert(v.try_push_back(Selective(9)) == Status::kOk);
   Checked moved = std::move(v);
   assert(v.empty() && moved.size() == 2 && moved[0].value == 7 && moved[1].value == 9);
+}
+
+void exercise_heap_only_move() {
+  CheckedSmallVec<Value, 0> source;
+  CheckedSmallVec<Value, 0> target;
+  assert(source.try_emplace_back(42) == Status::kOk);
+  assert(target.try_emplace_back(7) == Status::kOk);
+  const auto* storage = source.data();
+  fail_after = 0;
+  target = std::move(source);
+  assert(target.data() == storage && target.size() == 1 && target[0].x == 42);
+  assert(Value::live == 1 && source.empty() && source.capacity() == 0);
+  auto empty = std::move(source);
+  assert(empty.empty() && empty.capacity() == 0);
+  target = std::move(empty);
+  assert(target.empty() && target.capacity() == 0 && Value::live == 0);
+  assert(fail_after == 0);
+  fail_after = -1;
+}
+
+void exercise_resize() {
+  CheckedSmallVec<unsigned, 0> words;
+  fail_after = 0;
+  assert(words.try_resize(0) == Status::kOk && fail_after == 0);
+  assert(words.try_resize(3) == Status::kOutOfMemory && words.capacity() == 0);
+  assert(words.try_resize(3) == Status::kOk && words.size() == 3);
+  for (auto& word : words) {
+    assert(word == 0);
+    word = 42;
+  }
+  fail_after = 0;
+  assert(words.try_resize(1) == Status::kOk && words.try_resize(3) == Status::kOk);
+  assert(words[0] == 42 && words[1] == 0 && words[2] == 0 && fail_after == 0);
+
+  struct Item : Value {
+    Item() noexcept : Value(17) {}
+    Item(const Item&) = delete;
+    Item(Item&&) noexcept = default;
+  };
+  CheckedSmallVec<Item, 2> items;
+  assert(items.try_resize(2) == Status::kOk && Value::live == 2);
+  items[0].x = 8;
+  items[1].x = 9;
+  for (const auto n : {std::size_t{4}, std::size_t{9}}) {
+    const auto* before = items.data();
+    const auto size = items.size();
+    const auto capacity = items.capacity();
+    fail_after = 0;
+    assert(items.try_resize(items.max_size() + 1) == Status::kIntegerOverflow);
+    assert(items.try_resize(std::numeric_limits<std::size_t>::max()) == Status::kIntegerOverflow);
+    assert(fail_after == 0 && items.try_resize(n) == Status::kOutOfMemory);
+    assert(items.data() == before && items.size() == size && items.capacity() == capacity);
+    assert(items[0].x == 8 && items[1].x == 9 && Value::live == static_cast<int>(size));
+    assert(items.try_resize(n) == Status::kOk && items.size() == n);
+    assert(items[0].x == 8 && items[1].x == 9 && Value::live == static_cast<int>(n));
+    for (std::size_t i = 2; i < n; ++i) assert(items[i].x == 17);
+  }
+  const auto* heap = items.data();
+  fail_after = 0;
+  assert(items.try_resize(1) == Status::kOk && Value::live == 1 && items[0].x == 8);
+  assert(items.try_resize(2) == Status::kOk && Value::live == 2 && items[1].x == 17);
+  assert(items.try_resize(0) == Status::kOk && Value::live == 0);
+  assert(items.empty() && items.data() == heap && fail_after == 0);
+  fail_after = -1;
 }
 
 template <template <typename, std::size_t> class Vec>
@@ -392,6 +462,8 @@ void exercise_exceptions() {
 
 int main() {
   exercise_checked_construction();
+  exercise_heap_only_move();
+  exercise_resize();
   exercise_failures<CheckedSmallVec>();
   exercise_append<CheckedSmallVec>();
   exercise_lifetimes<CheckedSmallVec>();

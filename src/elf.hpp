@@ -285,19 +285,18 @@ struct DecodedReloc {
 };
 
 /// Receives each decoded record in table order.  Returning an error stops the
-/// decode and is passed through unchanged.  May throw (e.g. std::bad_alloc);
-/// the decoder holds no state that an exception could leave inconsistent.
-using RelocVisitor = Error (*)(void* context, const DecodedReloc& record);
+/// decode and is passed through unchanged. Report allocation failures as errors.
+using RelocVisitor = Error (*)(void* context, const DecodedReloc& record) noexcept;
 
 // Validate native relocation entry size, readable interval and slot arithmetic.
 // Visit all types; omit only a wholly contained JMPREL tail with the same end.
 Error decode_dynamic_relocations(const InspectedImage& image, RelocVisitor visit, void* context,
-                                 ScanBudget* budget = nullptr);
+                                 ScanBudget* budget = nullptr) noexcept;
 
 // Decode bounded APS2. Reject malformed SLEB128 and offset/addend overflow;
 // allow only zero padding after the declared records.
 Error decode_android_packed(const InspectedImage& image, RelocVisitor visit, void* context,
-                            ScanBudget* budget = nullptr);
+                            ScanBudget* budget = nullptr) noexcept;
 
 }  // namespace yukiplt::detail
 

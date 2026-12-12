@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
-#include "checked_shared.hpp"
+#include "yukiplt/detail/checked_shared.hpp"
 
 #include <atomic>
 #include <cassert>

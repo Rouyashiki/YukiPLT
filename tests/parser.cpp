@@ -793,7 +793,7 @@ struct RawAps2 {
     visited = 0;
     return detail::decode_android_packed(
         image,
-        [](void* context, const detail::DecodedReloc&) {
+        [](void* context, const detail::DecodedReloc&) noexcept {
           ++*static_cast<size_t*>(context);
           return Error::Ok();
         },

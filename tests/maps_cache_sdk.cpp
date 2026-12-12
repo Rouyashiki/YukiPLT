@@ -12,10 +12,10 @@
 #include <mutex>
 #include <new>
 #include <string_view>
+#include <type_traits>
 
 #include "maps_cache.hpp"
-#include "memory.hpp"
-#include "registry.hpp"
+#include "registry_access.hpp"
 
 #if !defined(__cpp_exceptions)
 #error "Exercise the public SDK with exceptions enabled"
@@ -94,13 +94,8 @@ std::mutex& op_mutex() noexcept {
 OperationGuard::OperationGuard() noexcept = default;
 OperationGuard::~OperationGuard() { assert(!owns_); }
 Error process_entry() noexcept { return Error::Ok(); }
-Registry::Registry() noexcept = default;
-Registry& Registry::instance() {
-  static Registry empty;
-  return empty;
-}
-bool Registry::cache_bound(const MapsCacheState*) const noexcept { return false; }
-Error Registry::prepare_cache_update(const MapsCacheState*, MapsCacheState&) const {
+bool cache_bound(const MapsCacheState*) noexcept { return false; }
+Error prepare_cache_update(const MapsCacheState*, MapsCacheState&) noexcept {
   return reject_update ? Error::Make(ErrorCode::kPermissionDenied) : Error::Ok();
 }
 }  // namespace yukiplt::detail
@@ -109,6 +104,16 @@ namespace {
 void check_sdk(bool capture) {
   using namespace yukiplt;
   using detail::MapsCacheAccess;
+  static_assert(sizeof(MapsCache) == sizeof(std::shared_ptr<detail::MapsCacheState>));
+  static_assert(alignof(MapsCache) == alignof(std::shared_ptr<detail::MapsCacheState>));
+  static_assert(std::is_nothrow_move_constructible_v<MapsCache>);
+  static_assert(!std::is_copy_constructible_v<MapsCache>);
+#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
+  static_assert(
+      std::is_same_v<detail::MapsCacheOwner, detail::CheckedShared<detail::MapsCacheState>>);
+#else
+  static_assert(std::is_same_v<detail::MapsCacheOwner, std::shared_ptr<detail::MapsCacheState>>);
+#endif
   MapsCache cache;
   auto refresh = [&] {
     if (!capture) return cache.import_text(replacement.data(), replacement.size());
@@ -120,9 +125,17 @@ void check_sdk(bool capture) {
     return result;
   };
   reject_sdk_allocation = true;
+#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
+  // Fail the private control block, then allow it but fail the first mapping.
+  fail_after = 0;
+  assert(refresh().code == ErrorCode::kOutOfMemory && !MapsCacheAccess::get(cache));
+  assert(fail_after == -1);
+  fail_after = 1;
+#else
   assert(refresh().code == ErrorCode::kOutOfMemory && !MapsCacheAccess::get(cache));
   reject_sdk_allocation = false;
   fail_after = 0;
+#endif
   assert(refresh().code == ErrorCode::kOutOfMemory && !MapsCacheAccess::get(cache));
   assert(fail_after == -1);
   assert(cache.import_text(original.data(), original.size()).ok());
@@ -140,7 +153,7 @@ void check_sdk(bool capture) {
     fail_after = step;
     const Error e = refresh();
     assert(e.code == ErrorCode::kOutOfMemory && e.sys_errno == 0 && fail_after == -1);
-    assert(MapsCacheAccess::get(cache) == state && state->invalid);
+    assert(MapsCacheAccess::get(cache).get() == state.get() && state->invalid);
     assert(state->mappings.data() == saved && !saved->writable);
     assert(state->pages.size() == 4 && state->pages.begin() == first);
   }
@@ -157,10 +170,14 @@ void check_sdk(bool capture) {
   }
   assert(refresh().ok() && !read_error);
   reject_sdk_allocation = false;
-  assert(MapsCacheAccess::get(cache) == state && !state->invalid);
+  assert(MapsCacheAccess::get(cache).get() == state.get() && !state->invalid);
   assert(state->mappings.size() == 1 && state->mappings[0].writable);
   assert(state->pages.size() == 4 && state->pages.begin()->second.vma.writable);
   assert(!cache.has_bindings());
+  MapsCache moved(std::move(cache));
+  assert(!MapsCacheAccess::get(cache) && MapsCacheAccess::get(moved).get() == state.get());
+  cache = std::move(moved);
+  assert(!MapsCacheAccess::get(moved) && MapsCacheAccess::get(cache).get() == state.get());
 }
 }  // namespace
 

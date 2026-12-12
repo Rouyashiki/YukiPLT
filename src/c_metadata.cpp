@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
-#include <atomic>
 #include <cstring>
-#include <limits>
-#include <string_view>
-#include <variant>
 
 #include "c_api.hpp"
+#include "c_metadata_rows.hpp"
 #include "common.hpp"
 #include "imports.hpp"
 #include "yukiplt.hpp"
@@ -34,45 +31,6 @@ static_assert(YUKIPLT_C_VERSION_SOURCE_NEEDED == 1 &&
               static_cast<uint32_t>(VersionSource::kNeeded) == YUKIPLT_C_VERSION_SOURCE_NEEDED);
 static_assert(YUKIPLT_C_VERSION_SOURCE_DEFINED == 2 &&
               static_cast<uint32_t>(VersionSource::kDefined) == YUKIPLT_C_VERSION_SOURCE_DEFINED);
-// Size queries and copies may race on an immutable handle. Concurrent first
-// readers can independently compute the same total from the owned records.
-struct TextBytes {
-  std::atomic<size_t> cached{SIZE_MAX};
-
-  template <typename Range, typename Add>
-  Result<size_t> get(const Range& values, Add add) {
-    size_t bytes = cached.load(std::memory_order_relaxed);
-    if (bytes != SIZE_MAX) return bytes;
-    bytes = 0;
-    for (const auto& value : values)
-      if (!add(bytes, value)) return Error::Make(ErrorCode::kIntegerOverflow);
-    cached.store(bytes, std::memory_order_relaxed);
-    return bytes;
-  }
-};
-struct Images final : TypedObject<Kind::kImages> {
-  TextBytes text_bytes;
-  std::vector<NamedImage> values;
-};
-struct Imports final : TypedObject<Kind::kImports> {
-  TextBytes text_bytes;
-  std::variant<ImportSnapshot, VersionedImportSnapshot, FunctionImportSnapshot> value;
-};
-template <typename T, typename H>
-Error publish_to(detail::CheckedShared<T> value, H* out) {
-  auto token = publish(std::move(value));
-  if (!token) return token.error();
-  out->token = token.value();
-  return Error::Ok();
-}
-template <typename T>
-Error save(Result<T>&& result, yukiplt_c_import_snapshot* out) {
-  if (!result) return result.error();
-  auto snapshot = detail::try_make_shared<Imports>();
-  if (!snapshot) return Error::Make(ErrorCode::kOutOfMemory);
-  snapshot->value = std::move(result.value());
-  return publish_to(std::move(snapshot), out);
-}
 template <typename View, typename Request, typename Call>
 Error select_batch(const View* view, const Request* requests, size_t count,
                    yukiplt_c_import_snapshot* out, size_t* failed_index, Call call) {
@@ -128,13 +86,9 @@ yukiplt_c_error yukiplt_c_find_images(const yukiplt_c_image_selector* selected,
     if (out->token || selected->struct_size != sizeof(*selected) ||
         selected->match > YUKIPLT_C_IMAGE_BIAS)
       return invalid();
-    auto result = find_images(
-        {static_cast<ImageMatch>(selected->match), selected->name, selected->load_bias});
-    if (!result) return result.error();
-    auto value = detail::try_make_shared<Images>();
-    if (!value) return Error::Make(ErrorCode::kOutOfMemory);
-    value->values = std::move(result.value());
-    return publish_to(std::move(value), out);
+    return save(find_images({static_cast<ImageMatch>(selected->match), selected->name,
+                             selected->load_bias}),
+                out);
   });
 }
 yukiplt_c_error yukiplt_c_find_image_containing(const void* address,
@@ -146,50 +100,7 @@ yukiplt_c_error yukiplt_c_find_image_containing(const void* address,
   return boundary([&]() -> Error {
     if (!out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token) return invalid();
-    auto result = find_image_containing(address);
-    if (!result) return result.error();
-    auto value = detail::try_make_shared<Images>();
-    if (!value) return Error::Make(ErrorCode::kOutOfMemory);
-    value->values.push_back(std::move(result.value()));
-    return publish_to(std::move(value), out);
-  });
-}
-yukiplt_c_error yukiplt_c_image_list_destroy(yukiplt_c_image_list* value) noexcept {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error())
-    return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
-
-  return boundary([&] {
-    return value ? destroy(value->token, Kind::kImages) : Error::Make(ErrorCode::kNullPointer);
-  });
-}
-yukiplt_c_error yukiplt_c_image_list_copy(const yukiplt_c_image_list* handle,
-                                          yukiplt_c_image_record* rows, size_t capacity, char* text,
-                                          size_t text_capacity, size_t* required_count,
-                                          size_t* required_text) noexcept {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error())
-    return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
-
-  return boundary([&]() -> Error {
-    if (!handle) return Error::Make(ErrorCode::kNullPointer);
-    auto owned = acquire(handle->token, Kind::kImages);
-    if (!owned) return invalid();
-    auto& images = static_cast<Images&>(*owned);
-    auto& values = images.values;
-    auto bytes = images.text_bytes.get(values, [](size_t& size, const NamedImage& image) {
-      return append_size(size, image.path);
-    });
-    if (!bytes) return bytes.error();
-    bool sizes_only = false;
-    if (auto e = buffers(values.size(), bytes.value(), rows, capacity, text, text_capacity,
-                         required_count, required_text, sizes_only))
-      return e;
-    if (sizes_only) return Error::Ok();
-    size_t offset = 0;
-    for (size_t i = 0; i < values.size(); ++i)
-      rows[i] = {image(values[i].image), copy_text(values[i].path, text, offset)};
-    return Error::Ok();
+    return save(find_image_containing(address), out);
   });
 }
 yukiplt_c_error yukiplt_c_inspect_imports(const yukiplt_c_image* view, uint32_t kind,
@@ -229,11 +140,7 @@ yukiplt_c_error yukiplt_c_select_import(const yukiplt_c_image* view,
   return boundary([&]() -> Error {
     if (!view || !selected || !out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token || !valid(*selected)) return invalid();
-    auto result = find_import(image(*view), selector(*selected));
-    if (!result) return result.error();
-    VersionedImportSnapshot snapshot;
-    snapshot.imports.push_back(std::move(result.value()));
-    return save(Result<VersionedImportSnapshot>{std::move(snapshot)}, out);
+    return save(find_import(image(*view), selector(*selected)), out);
   });
 }
 yukiplt_c_error yukiplt_c_select_function_import(const yukiplt_c_image* view,
@@ -246,11 +153,7 @@ yukiplt_c_error yukiplt_c_select_function_import(const yukiplt_c_image* view,
   return boundary([&]() -> Error {
     if (!view || !selected || !out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token || !valid(*selected)) return invalid();
-    auto result = find_function_import(image(*view), selector(*selected));
-    if (!result) return result.error();
-    FunctionImportSnapshot snapshot;
-    snapshot.imports.push_back(std::move(result.value()));
-    return save(Result<FunctionImportSnapshot>{std::move(snapshot)}, out);
+    return save(find_function_import(image(*view), selector(*selected)), out);
   });
 }
 yukiplt_c_error yukiplt_c_select_imports(const yukiplt_c_image* view,
@@ -302,60 +205,6 @@ yukiplt_c_error yukiplt_c_select_function_imports_named(const yukiplt_c_named_im
   });
 }
 
-yukiplt_c_error yukiplt_c_import_snapshot_destroy(yukiplt_c_import_snapshot* value) noexcept {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error())
-    return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
-
-  return boundary([&] {
-    return value ? destroy(value->token, Kind::kImports) : Error::Make(ErrorCode::kNullPointer);
-  });
-}
-yukiplt_c_error yukiplt_c_import_snapshot_copy(const yukiplt_c_import_snapshot* handle,
-                                               yukiplt_c_import_record* rows, size_t capacity,
-                                               char* text, size_t text_capacity,
-                                               size_t* required_count, size_t* required_text,
-                                               uint32_t* kind, size_t* skipped) noexcept {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error())
-    return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
-
-  return boundary([&]() -> Error {
-    if (!handle || !kind || !skipped) return Error::Make(ErrorCode::kNullPointer);
-    auto owned = acquire(handle->token, Kind::kImports);
-    if (!owned) return invalid();
-    auto& imports = static_cast<Imports&>(*owned);
-    auto& value = imports.value;
-    return std::visit(
-        [&](const auto& snapshot) -> Error {
-          const auto empty = empty_text();
-          auto bytes =
-              imports.text_bytes.get(snapshot.imports, [empty](size_t& size, const auto& item) {
-                auto v = record(item);
-                return append_size(size, v.import.symbol) &&
-                       append_size(size, v.version ? v.version->name : empty) &&
-                       append_size(size, v.version ? v.version->dependency : empty);
-              });
-          if (!bytes) return bytes.error();
-          bool sizes_only = false;
-          if (auto e = buffers(snapshot.imports.size(), bytes.value(), rows, capacity, text,
-                               text_capacity, required_count, required_text, sizes_only))
-            return e;
-          if (!sizes_only) {
-            size_t offset = 0, index = 0;
-            for (const auto& item : snapshot.imports) {
-              auto v = record(item);
-              auto r = copy_import(v, text, offset);
-              rows[index++] = r;
-            }
-          }
-          *kind = static_cast<uint32_t>(value.index());
-          *skipped = snapshot.skipped_relocations;
-          return Error::Ok();
-        },
-        value);
-  });
-}
 }  // extern "C"
 
 namespace {
@@ -369,10 +218,6 @@ static_assert(YUKIPLT_C_TEXT_PREFIX == 2 && static_cast<uint32_t>(TextMatchKind:
 static_assert(YUKIPLT_C_TEXT_SUFFIX == 3 && static_cast<uint32_t>(TextMatchKind::kSuffix) == 3);
 static_assert(YUKIPLT_C_TEXT_SUBSTRING == 4 &&
               static_cast<uint32_t>(TextMatchKind::kSubstring) == 4);
-struct Candidates final : TypedObject<Kind::kCandidates> {
-  TextBytes text_bytes;
-  std::vector<FunctionCandidate> value;
-};
 bool valid_text(const yukiplt_c_text_match& text) noexcept {
   return text.kind <= YUKIPLT_C_TEXT_SUBSTRING && (text.text || !text.length) &&
          (text.kind != YUKIPLT_C_TEXT_ANY || !text.length);
@@ -449,8 +294,8 @@ yukiplt_c_error yukiplt_c_expand_candidates(const yukiplt_c_candidate_image* inp
         detail::ScanBudget budget;
         budget.cause = &context;
         if (auto e = budget.take_objects<NamedImage>(count)) return e;
-        std::vector<NamedImage> images;
-        images.reserve(count);
+        detail::CheckedSmallVec<NamedImage, 0> images;
+        if (auto e = detail::small_vec_error(images.try_reserve(count))) return e;
         for (size_t i = 0; i < count; ++i) {
           if (input[i].struct_size != sizeof(input[i]) || !input[i].path) return invalid();
           const auto length = std::strlen(input[i].path);
@@ -458,14 +303,19 @@ yukiplt_c_error yukiplt_c_expand_candidates(const yukiplt_c_candidate_image* inp
           if (!detail::safe_add(length, size_t{1}, bytes))
             return Error::Make(ErrorCode::kIntegerOverflow);
           if (auto e = budget.take_bytes(bytes)) return e;
-          images.push_back({image(input[i].image), input[i].path});
+          if (auto e = detail::small_vec_error(
+                  images.try_push_back({image(input[i].image), input[i].path})))
+            return e;
         }
         if (auto e = budget.take_objects<CandidatePattern>(options->exclude_count)) return e;
-        std::vector<CandidatePattern> exclusions;
-        exclusions.reserve(options->exclude_count);
+        detail::CheckedSmallVec<CandidatePattern, 0> exclusions;
+        if (auto e = detail::small_vec_error(exclusions.try_reserve(options->exclude_count)))
+          return e;
         for (size_t i = 0; i < options->exclude_count; ++i) {
           if (!valid_pattern(options->exclude[i])) return invalid();
-          exclusions.push_back(pattern(options->exclude[i]));
+          if (auto e =
+                  detail::small_vec_error(exclusions.try_push_back(pattern(options->exclude[i]))))
+            return e;
         }
         Predicate host{options->predicate, options->context, {}};
         CandidateSelection selection{options->sources,
@@ -484,13 +334,7 @@ yukiplt_c_error yukiplt_c_expand_candidates(const yukiplt_c_candidate_image* inp
             detail_result.cause = ErrorCause::kHostCallback;
           return expanded.error();
         }
-        auto owned = detail::try_make_shared<Candidates>();
-        if (!owned) return Error::Make(ErrorCode::kOutOfMemory);
-        owned->value = std::move(expanded.value());
-        auto token = publish(owned);
-        if (!token) return token.error();
-        out->token = token.value();
-        return Error::Ok();
+        return save_rows(std::move(expanded.value()), out);
       },
       &context);
   if (diagnostic) {
@@ -508,47 +352,5 @@ yukiplt_c_error yukiplt_c_expand_candidates(const yukiplt_c_candidate_image* inp
     *diagnostic = d;
   }
   return result;
-}
-yukiplt_c_error yukiplt_c_candidates_destroy(yukiplt_c_candidates* h) noexcept {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error())
-    return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
-
-  return boundary([&] {
-    return h ? destroy(h->token, Kind::kCandidates) : Error::Make(ErrorCode::kNullPointer);
-  });
-}
-yukiplt_c_error yukiplt_c_candidates_copy(const yukiplt_c_candidates* h,
-                                          yukiplt_c_candidate_record* rows, size_t capacity,
-                                          char* text, size_t text_capacity, size_t* required_count,
-                                          size_t* required_text) noexcept {
-  yukiplt::detail::OperationGuard admission;
-  if (admission.error())
-    return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
-
-  return boundary([&]() -> Error {
-    if (!h) return Error::Make(ErrorCode::kNullPointer);
-    auto base = acquire(h->token, Kind::kCandidates);
-    if (!base) return invalid();
-    auto& candidates = static_cast<Candidates&>(*base);
-    auto& values = candidates.value;
-    auto bytes = candidates.text_bytes.get(values, [](size_t& size, const FunctionCandidate& c) {
-      return append_size(size, c.path) && append_size(size, c.selected.base.import.symbol) &&
-             append_size(size, c.selected.base.version.name) &&
-             append_size(size, c.selected.base.version.dependency);
-    });
-    if (!bytes) return bytes.error();
-    bool sizes_only = false;
-    if (auto e = buffers(values.size(), bytes.value(), rows, capacity, text, text_capacity,
-                         required_count, required_text, sizes_only))
-      return e;
-    if (sizes_only) return Error::Ok();
-    size_t offset = 0, index = 0;
-    for (const auto& c : values) {
-      auto path = copy_text(c.path, text, offset);
-      rows[index++] = {image(c.image), path, copy_import(record(c.selected), text, offset)};
-    }
-    return Error::Ok();
-  });
 }
 }  // extern "C"

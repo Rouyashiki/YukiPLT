@@ -5,11 +5,8 @@
 
 #include <algorithm>
 #include <limits>
-#include <mutex>
-#include <new>
-#include <random>
-#include <stdexcept>
 
+#include "checked_lock.hpp"
 #include "common.hpp"
 #include "maps_cache.hpp"
 #include "memory.hpp"
@@ -410,12 +407,9 @@ yukiplt_c_error yukiplt_c_trim_idle_storage(void) noexcept {
 
   if (Error e = detail::process_entry()) return converted(e);
   static_assert(YUKIPLT_C_FEATURE_IDLE_STORAGE == 16);
-  try {
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
-    return converted(detail::Registry::instance().trim_idle_storage());
-  } catch (...) {
-    return converted(detail::current_exception_error());
-  }
+  detail::CheckedLock lock(detail::op_mutex());
+  if (Error e = lock.error()) return converted(e);
+  return converted(detail::Registry::instance().trim_idle_storage());
 }
 
 int yukiplt_c_has_feature(uint32_t feature_id) noexcept {
@@ -792,42 +786,6 @@ yukiplt_c_error yukiplt_c_hook_functions_diagnosed_named(
 }
 }  // extern C
 
-namespace yukiplt::detail::c_objects {
-namespace {
-uint64_t make_salt() {
-  std::random_device random;
-  return (uint64_t{random()} << 32) ^ random();
-}
-ObjectTable& store() {
-  static NoDestructor<ObjectTable> value(make_salt());
-  return value.get();
-}
-}  // namespace
-Result<uint64_t> publish(CheckedShared<Object> object) {
-  if (!object) return Error::Make(ErrorCode::kOutOfMemory);
-  return store().publish(std::move(object));
-}
-CheckedShared<Object> acquire(uint64_t token, Kind kind) {
-  if (!token) return {};
-  return store().acquire(token, kind);
-}
-Error destroy(uint64_t& token, Kind kind) {
-  if (!token) return Error::Ok();
-  return store().destroy(token, kind);
-}
-}  // namespace yukiplt::detail::c_objects
-
-namespace yukiplt::detail {
-Error initialize_c_store() noexcept {
-  try {
-    (void)c_objects::store();
-    return Error::Ok();
-  } catch (...) {
-    return current_exception_error();
-  }
-}
-}  // namespace yukiplt::detail
-
 extern "C" {
 yukiplt_c_error yukiplt_c_hook_batch_cached(const yukiplt_c_maps_cache* cache,
                                             const yukiplt_c_image* image,
@@ -860,8 +818,9 @@ yukiplt_c_error yukiplt_c_hook_batch_diagnosed_cached(
       [&] {
         auto lease = detail::c_objects::get_cache(cache);
         if (!lease) {
-          operation.cause = ErrorCause::kCacheInvalid;
-          return Error::Make(ErrorCode::kInvalidArgument);
+          if (lease.error().code == ErrorCode::kInvalidArgument)
+            operation.cause = ErrorCause::kCacheInvalid;
+          return lease.error();
         }
         if (!image || !requests || !handle) return Error::Make(ErrorCode::kNullPointer);
         if (handle->token != 0 || count == 0 || count > kLimit)
@@ -873,8 +832,8 @@ yukiplt_c_error yukiplt_c_hook_batch_diagnosed_cached(
           converted_requests[i] = {selector(requests[i].target), requests[i].replacement,
                                    requests[i].out_original};
         }
-        auto result = hook_imports_cached(lease->value, view(*image), converted_requests, count,
-                                          reports, &operation);
+        auto result = hook_imports_cached(lease.value()->value, view(*image), converted_requests,
+                                          count, reports, &operation);
         handle->token = token(result.handle);
         detail_api::set(result.handle, detail_api::invalid());  // transfer, do not abandon
         copy_reports(output, reports, count);
@@ -915,8 +874,9 @@ yukiplt_c_error yukiplt_c_hook_batch_diagnosed_named_cached(
       [&] {
         auto lease = detail::c_objects::get_cache(cache);
         if (!lease) {
-          operation.cause = ErrorCause::kCacheInvalid;
-          return Error::Make(ErrorCode::kInvalidArgument);
+          if (lease.error().code == ErrorCode::kInvalidArgument)
+            operation.cause = ErrorCause::kCacheInvalid;
+          return lease.error();
         }
         if (!image || !requests || !handle) return Error::Make(ErrorCode::kNullPointer);
         if (handle->token != 0 || count == 0 || count > kLimit)
@@ -930,8 +890,8 @@ yukiplt_c_error yukiplt_c_hook_batch_diagnosed_named_cached(
           converted_requests[i] = {selector(requests[i].target), requests[i].replacement,
                                    requests[i].out_original};
         }
-        auto result = hook_imports_named_cached(lease->value, named.value(), converted_requests,
-                                                count, reports, &operation);
+        auto result = hook_imports_named_cached(lease.value()->value, named.value(),
+                                                converted_requests, count, reports, &operation);
         handle->token = token(result.handle);
         detail_api::set(result.handle, detail_api::invalid());  // transfer, do not abandon
         copy_reports(output, reports, count);
@@ -960,8 +920,9 @@ yukiplt_c_error yukiplt_c_hook_batch_nonnull_named_cached(
       [&] {
         auto lease = detail::c_objects::get_cache(cache);
         if (!lease) {
-          operation.cause = ErrorCause::kCacheInvalid;
-          return Error::Make(ErrorCode::kInvalidArgument);
+          if (lease.error().code == ErrorCode::kInvalidArgument)
+            operation.cause = ErrorCause::kCacheInvalid;
+          return lease.error();
         }
         if (!image || !requests || !handle) return Error::Make(ErrorCode::kNullPointer);
         if (handle->token != 0 || count == 0 || count > kLimit)
@@ -980,7 +941,7 @@ yukiplt_c_error yukiplt_c_hook_batch_nonnull_named_cached(
                                    requests[i].out_original};
         }
         auto result = hook_batch_nonnull_named_cached(
-            lease->value, named.value(), converted_requests, count, reports, &operation);
+            lease.value()->value, named.value(), converted_requests, count, reports, &operation);
         handle->token = token(result.handle);
         detail_api::set(result.handle, detail_api::invalid());  // transfer, do not abandon
         copy_reports(output, reports, count);
@@ -1009,8 +970,9 @@ yukiplt_c_error yukiplt_c_hook_functions_diagnosed_cached(
       [&] {
         auto lease = detail::c_objects::get_cache(cache);
         if (!lease) {
-          operation.cause = ErrorCause::kCacheInvalid;
-          return Error::Make(ErrorCode::kInvalidArgument);
+          if (lease.error().code == ErrorCode::kInvalidArgument)
+            operation.cause = ErrorCause::kCacheInvalid;
+          return lease.error();
         }
         if (!image || !requests || !handle) return Error::Make(ErrorCode::kNullPointer);
         if (handle->token != 0 || count == 0 || count > kLimit)
@@ -1027,8 +989,8 @@ yukiplt_c_error yukiplt_c_hook_functions_diagnosed_cached(
           translated[i].require_current = requests[i].require_current != 0;
           translated[i].expected_current = requests[i].expected_current;
         }
-        auto result = hook_function_imports_cached(lease->value, view(*image), translated, count,
-                                                   reports, &operation);
+        auto result = hook_function_imports_cached(lease.value()->value, view(*image), translated,
+                                                   count, reports, &operation);
         handle->token = token(result.handle);
         detail_api::set(result.handle, detail_api::invalid());
         copy_reports(output, reports, count);
@@ -1057,8 +1019,9 @@ yukiplt_c_error yukiplt_c_hook_functions_diagnosed_named_cached(
       [&] {
         auto lease = detail::c_objects::get_cache(cache);
         if (!lease) {
-          operation.cause = ErrorCause::kCacheInvalid;
-          return Error::Make(ErrorCode::kInvalidArgument);
+          if (lease.error().code == ErrorCode::kInvalidArgument)
+            operation.cause = ErrorCause::kCacheInvalid;
+          return lease.error();
         }
         if (!image || !requests || !handle) return Error::Make(ErrorCode::kNullPointer);
         if (handle->token != 0 || count == 0 || count > kLimit)
@@ -1077,8 +1040,8 @@ yukiplt_c_error yukiplt_c_hook_functions_diagnosed_named_cached(
           translated[i].require_current = requests[i].require_current != 0;
           translated[i].expected_current = requests[i].expected_current;
         }
-        auto result = hook_function_imports_named_cached(lease->value, named.value(), translated,
-                                                         count, reports, &operation);
+        auto result = hook_function_imports_named_cached(lease.value()->value, named.value(),
+                                                         translated, count, reports, &operation);
         handle->token = token(result.handle);
         detail_api::set(result.handle, detail_api::invalid());
         copy_reports(output, reports, count);
@@ -1106,8 +1069,9 @@ yukiplt_c_error yukiplt_c_unhook_diagnosed_cached(
       [&] {
         auto lease = detail::c_objects::get_cache(cache);
         if (!lease) {
-          operation.cause = ErrorCause::kCacheInvalid;
-          return Error::Make(ErrorCode::kInvalidArgument);
+          if (lease.error().code == ErrorCode::kInvalidArgument)
+            operation.cause = ErrorCause::kCacheInvalid;
+          return lease.error();
         }
         if (!handle) return Error::Make(ErrorCode::kNullPointer);
         if (!handle->token) {
@@ -1118,8 +1082,9 @@ yukiplt_c_error yukiplt_c_unhook_diagnosed_cached(
         SlotReport reports[kLimit];
         size_t count = 0;
         const size_t cap = output ? std::min(capacity, kLimit) : 0;
-        Error result = detail::unhook_for_c(admission.context(), &lease->value, borrowed.value,
-                                            output ? reports : nullptr, cap, count, &operation);
+        Error result =
+            detail::unhook_for_c(admission.context(), &lease.value()->value, borrowed.value,
+                                 output ? reports : nullptr, cap, count, &operation);
         handle->token = token(borrowed.value);
         copy_reports(output, reports, std::min(count, cap));
         return result;
@@ -1138,7 +1103,7 @@ yukiplt_c_error yukiplt_c_query_cached(const yukiplt_c_maps_cache* cache,
 
   return guarded(admission.context(), [&] {
     auto lease = detail::c_objects::get_cache(cache);
-    if (!lease) return Error::Make(ErrorCode::kInvalidArgument);
+    if (!lease) return lease.error();
     if (!handle) return Error::Make(ErrorCode::kNullPointer);
     if (!handle->token) return Error::Make(ErrorCode::kInvalidArgument);
     BorrowedHandle borrowed(handle->token);
@@ -1146,7 +1111,7 @@ yukiplt_c_error yukiplt_c_query_cached(const yukiplt_c_maps_cache* cache,
     size_t count = 0;
     const size_t cap = std::min(capacity, kLimit);
     Error result =
-        query_cached(lease->value, borrowed.value, output ? reports : nullptr, cap, &count);
+        query_cached(lease.value()->value, borrowed.value, output ? reports : nullptr, cap, &count);
     if (result) return result;
     if (total) *total = count;
     copy_reports(output, reports, std::min(cap, count));
@@ -1176,8 +1141,8 @@ yukiplt_c_error yukiplt_c_maps_cache_capture(yukiplt_c_maps_cache* cache) noexce
 
   return guarded(admission.context(), [&]() -> Error {
     auto lease = detail::c_objects::get_cache(cache);
-    if (!lease) return Error::Make(ErrorCode::kInvalidArgument);
-    return lease->value.capture();
+    if (!lease) return lease.error();
+    return lease.value()->value.capture();
   });
 }
 yukiplt_c_error yukiplt_c_maps_cache_import_text(yukiplt_c_maps_cache* cache, const char* text,
@@ -1188,8 +1153,8 @@ yukiplt_c_error yukiplt_c_maps_cache_import_text(yukiplt_c_maps_cache* cache, co
 
   return guarded(admission.context(), [&]() -> Error {
     auto lease = detail::c_objects::get_cache(cache);
-    if (!lease) return Error::Make(ErrorCode::kInvalidArgument);
-    return lease->value.import_text(text, length);
+    if (!lease) return lease.error();
+    return lease.value()->value.import_text(text, length);
   });
 }
 yukiplt_c_error yukiplt_c_maps_cache_invalidate(yukiplt_c_maps_cache* cache) noexcept {
@@ -1199,8 +1164,8 @@ yukiplt_c_error yukiplt_c_maps_cache_invalidate(yukiplt_c_maps_cache* cache) noe
 
   return guarded(admission.context(), [&]() -> Error {
     auto lease = detail::c_objects::get_cache(cache);
-    if (!lease) return Error::Make(ErrorCode::kInvalidArgument);
-    return lease->value.invalidate();
+    if (!lease) return lease.error();
+    return lease.value()->value.invalidate();
   });
 }
 yukiplt_c_error yukiplt_c_maps_cache_destroy(yukiplt_c_maps_cache* cache) noexcept {

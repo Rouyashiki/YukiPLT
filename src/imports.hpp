@@ -79,12 +79,16 @@ struct SelectedRequests {
 };
 
 // Pure parsing over an inspected image whose metadata remains readable.
-// May allocate; the public API catches failures before leaving the loader callback.
+// Checked scratch storage owns the records. Text views borrow the validated image.
 struct ImportView {
   std::string_view symbol;
   uint32_t symbol_index;
   size_t relocation_index;
   uintptr_t slot_address;
+};
+struct ImportScanView {
+  CheckedSmallVec<ImportView, 0> imports;
+  size_t skipped_relocations = 0;
 };
 struct SymbolVersionView {
   std::string_view name;
@@ -99,7 +103,7 @@ struct VersionedImportView {
   SymbolVersionView version;
 };
 struct VersionedScanView {
-  std::vector<VersionedImportView> imports;
+  CheckedSmallVec<VersionedImportView, 0> imports;
   size_t skipped_relocations = 0;
 };
 struct FunctionImportView {
@@ -115,14 +119,15 @@ struct FunctionRelocView {
   bool slot_eligible = true;
 };
 struct FunctionScanView {
-  std::vector<FunctionRelocView> records;
+  CheckedSmallVec<FunctionRelocView, 0> records;
   size_t skipped_relocations = 0;
 };
 VersionedImport own_import(const VersionedImportView&);
 FunctionImport own_import(const FunctionImportView&);
-Result<VersionedScanView> scan_versioned_views(const InspectedImage&, CauseContext* = nullptr);
+Result<VersionedScanView> scan_versioned_views(const InspectedImage&,
+                                               CauseContext* = nullptr) noexcept;
 // Batch scratch records may be grouped by name after validating them in relocation order.
-Result<VersionedScanView> scan_batch_versioned_views(const InspectedImage&, ScanBudget&);
+Result<VersionedScanView> scan_batch_versioned_views(const InspectedImage&, ScanBudget&) noexcept;
 struct FunctionScanSources {
   uint32_t tables = 0;
   uint32_t address_tables = 0;
@@ -134,7 +139,7 @@ struct FunctionScanSources {
   }
 };
 Result<FunctionScanView> scan_function_views(const InspectedImage&, FunctionScanSources,
-                                             ScanBudget* = nullptr);
+                                             ScanBudget* = nullptr) noexcept;
 bool import_matches(const VersionedImportView&, const ImportSelector&) noexcept;
 bool import_qualifiers_match(const VersionedImportView&, const ImportSelector&) noexcept;
 Result<size_t> select_import(const VersionedScanView&, const ImportSelector&);
@@ -155,20 +160,15 @@ Result<std::vector<Result<VersionedImport>>> inspect_selected_imports(const Imag
                                                                       size_t);
 Result<std::vector<Result<FunctionImport>>> inspect_selected_functions(
     const ImageView&, FunctionScanSources, const FunctionImportSelector*, size_t);
-// Views expire when the caller's image stability window ends. The visitor
-// cannot stop validation of later records or the final duplicate-slot check.
-Error walk_imports(const InspectedImage&, void (*visit)(void*, const ImportView&), void*,
-                   size_t& skipped);
+// The caller keeps the image stable until all borrowed text has been consumed.
+// Visitors return errors directly. A successful walk validates the entire table.
+using ImportVisitor = Error (*)(void*, const ImportView&) noexcept;
+Error walk_imports(const InspectedImage&, ImportVisitor, void*, size_t& skipped) noexcept;
+Result<ImportScanView> scan_import_views(const InspectedImage&) noexcept;
 Result<ImportSnapshot> snapshot_imports(const InspectedImage& image);
 
 Result<VersionedImportSnapshot> snapshot_versioned_imports(const InspectedImage& image,
                                                            CauseContext* cause = nullptr);
-// Attach version metadata to a caller-provided import set (shared by the
-// JUMP_SLOT and function-import paths).
-Result<VersionedImportSnapshot> resolve_versions(const InspectedImage& image,
-                                                 std::vector<ImportInfo> imports,
-                                                 size_t skipped_relocations,
-                                                 ScanBudget* budget = nullptr);
 Error validate_selector(const ImportSelector& selector) noexcept;
 bool import_matches(const VersionedImport&, const ImportSelector&) noexcept;
 Result<size_t> select_import(const VersionedImportSnapshot& snapshot,
@@ -187,7 +187,7 @@ struct FunctionReloc {
 /// order (JMPREL, then native dynamic, then APS2). Records outside the scanned
 /// types or with symbol index zero are counted as skipped.
 struct RawFunctionSnapshot {
-  std::vector<FunctionReloc> records;
+  CheckedSmallVec<FunctionReloc, 0> records;
   size_t skipped_relocations = 0;
 };
 

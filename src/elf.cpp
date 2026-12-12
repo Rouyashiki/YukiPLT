@@ -747,7 +747,7 @@ Expected<uint32_t, Error> lookup_symbol(const InspectedImage& image, const char*
     auto result = gnu_hash_lookup(image, name);
     if (!result) return result.error();
     const auto& found = result.value();
-    if (found.has_value()) return found.value();
+    if (found.has_value()) return *found;
   }
 
   // Fall back to SysV hash.
@@ -755,7 +755,7 @@ Expected<uint32_t, Error> lookup_symbol(const InspectedImage& image, const char*
     auto result = sysv_hash_lookup(image, name);
     if (!result) return result.error();
     const auto& found = result.value();
-    if (found.has_value()) return found.value();
+    if (found.has_value()) return *found;
   }
 
   // If neither hash table exists, report it.

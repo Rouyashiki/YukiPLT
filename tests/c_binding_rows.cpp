@@ -9,16 +9,19 @@
 #include <cstddef>
 #include <cstring>
 #include <new>
+#include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace {
 int fail_after = -1;
 }  // namespace
 
 void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
-  if (fail_after >= 0 && fail_after-- == 0) return nullptr;
+  if (fail_after >= 0) {
+    const auto previous = fail_after--;
+    if (previous == 0) return nullptr;
+  }
   return ::operator new(n);
 }
 
@@ -26,10 +29,11 @@ namespace {
 using yukiplt::ErrorCode;
 using yukiplt::RuleBinding;
 using yukiplt::detail::c_copy::BindingRows;
+using Bindings = yukiplt::detail::ResultRows<RuleBinding>;
 
+static_assert(std::is_same_v<decltype(RuleBinding::path), yukiplt::detail::ResultText>);
 static_assert(std::is_nothrow_move_assignable_v<BindingRows>);
-static_assert(
-    noexcept(std::declval<BindingRows&>().assign(std::declval<const std::vector<RuleBinding>&>())));
+static_assert(noexcept(std::declval<BindingRows&>().assign(std::declval<const Bindings&>())));
 static_assert(noexcept(std::declval<const BindingRows&>().copy(nullptr, 0, nullptr, 0, nullptr,
                                                                nullptr)));
 
@@ -37,12 +41,26 @@ constexpr yukiplt::NativeElfPhdr headers[2]{};
 constexpr char paths[] = "alpha\0\0x\0y";
 constexpr std::size_t count = 3;
 
-std::vector<RuleBinding> records() {
-  std::vector<RuleBinding> result(count);
+#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
+Bindings make_bindings(std::size_t size) {
+  Bindings rows;
+  assert(rows.try_resize(size) == yukiplt::detail::SmallVecStatus::kOk);
+  return rows;
+}
+void set_path(RuleBinding& row, std::string_view path) {
+  assert(row.path.try_assign(path) == yukiplt::detail::SmallVecStatus::kOk);
+}
+#else
+Bindings make_bindings(std::size_t size) { return Bindings(size); }
+void set_path(RuleBinding& row, std::string_view path) { row.path.assign(path); }
+#endif
+
+Bindings records() {
+  auto result = make_bindings(count);
   auto& first = result[0];
   first.rule_id = 0x123456789abcdef0ULL;
   first.image = {0x1234, headers, 2, 0x123456789ULL};
-  first.path = "alpha";
+  set_path(first, "alpha");
   first.original_index = 7;
   first.state = yukiplt::RuleState::kRestoreFailed;
   first.error = yukiplt::Error::Sys(ErrorCode::kPermissionDenied, EACCES);
@@ -50,7 +68,7 @@ std::vector<RuleBinding> records() {
   first.restore_report = {21, 22, 23, yukiplt::SlotStatus::kConflict};
   result[1].rule_id = 10;
   result[2].rule_id = 20;
-  result[2].path.assign("x\0y", 3);
+  set_path(result[2], {"x\0y", 3});
   return result;
 }
 
@@ -111,9 +129,12 @@ void check_buffers(const BindingRows& snapshot) {
 }
 
 void check_retry(BindingRows& snapshot) {
-  std::vector<RuleBinding> replacement(1);
+  auto replacement = make_bindings(1);
   replacement[0].rule_id = 700;
-  replacement[0].path.assign(8192, 'a');
+  std::array<char, 8192> path;
+  path.fill('a');
+  set_path(replacement[0], {path.data(), path.size()});
+  path.fill('!');
   for (int step = 0; step < 2; ++step) {
     fail_after = step;
     assert(snapshot.assign(replacement).code == ErrorCode::kOutOfMemory);

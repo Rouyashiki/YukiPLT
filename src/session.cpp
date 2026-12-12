@@ -6,13 +6,13 @@
 #include <cstring>
 #include <limits>
 #include <new>
-#include <set>
-#include <stdexcept>
-#include <tuple>
 
+#include "checked_index.hpp"
 #include "common.hpp"
 #include "imports.hpp"
 #include "maps_cache.hpp"
+#include "result_storage.hpp"
+#include "session_storage.hpp"
 #include "system_images.hpp"
 #include "yukiplt.hpp"
 
@@ -23,72 +23,20 @@
 
 #include "elf.hpp"
 
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Embedded session storage must be compiled with -fno-exceptions"
+#endif
+
 namespace yukiplt {
 namespace {
-constexpr size_t kGroupLimit = 64;
+using detail::kGroupLimit;
+using detail::OperationImages;
+using detail::same_image;
 
-bool same_image(const ImageView& a, const ImageView& b) noexcept {
-  return a.load_bias == b.load_bias && a.phdr_table == b.phdr_table &&
-         a.phdr_count == b.phdr_count && a.instance_token == b.instance_token;
+Error record_unique(detail::CheckedSet& keys, uintptr_t key) noexcept {
+  if (keys.contains(key)) return Error::Make(ErrorCode::kInvalidArgument);
+  return keys.try_insert(key) ? Error::Ok() : Error::Make(ErrorCode::kOutOfMemory);
 }
-
-// Only large operations build indexes; group numbers follow first appearance.
-class OperationImages {
- public:
-  template <typename ImageAt>
-  OperationImages(size_t count, ImageAt image_at) {
-    if (count <= kGroupLimit) return;
-    struct Entry {
-      ImageView image;
-      size_t first;
-      size_t group = 0;
-    };
-    auto key = [](const ImageView& image) {
-      return std::make_tuple(image.load_bias, reinterpret_cast<uintptr_t>(image.phdr_table),
-                             image.phdr_count, image.instance_token);
-    };
-    std::vector<Entry> sorted;
-    sorted.reserve(count);
-    for (size_t i = 0; i < count; ++i) sorted.push_back({image_at(i), i});
-    std::sort(sorted.begin(), sorted.end(), [&](const Entry& a, const Entry& b) {
-      return key(a.image) == key(b.image) ? a.first < b.first : key(a.image) < key(b.image);
-    });
-    sorted.erase(
-        std::unique(sorted.begin(), sorted.end(),
-                    [](const Entry& a, const Entry& b) { return same_image(a.image, b.image); }),
-        sorted.end());
-    first_.reserve(sorted.size());
-    for (const auto& entry : sorted) first_.push_back(entry.first);
-    std::sort(first_.begin(), first_.end());
-    for (auto& entry : sorted)
-      entry.group = static_cast<size_t>(
-          std::lower_bound(first_.begin(), first_.end(), entry.first) - first_.begin());
-    groups_.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-      auto found = std::lower_bound(sorted.begin(), sorted.end(), image_at(i),
-                                    [&](const Entry& entry, const ImageView& image) {
-                                      return key(entry.image) < key(image);
-                                    });
-      groups_.push_back(found->group);
-    }
-    next_.resize(count, ~size_t{0});
-    seen_.resize(first_.size());
-    auto last = first_;
-    for (size_t i = 0; i < count; ++i) {
-      const size_t group = groups_[i];
-      if (i != first_[group]) next_[last[group]] = i;
-      last[group] = i;
-    }
-  }
-  bool enabled() const noexcept { return !groups_.empty(); }
-  size_t group(size_t index) const noexcept { return groups_[index]; }
-  size_t first(size_t index) const noexcept { return first_[groups_[index]]; }
-  size_t next(size_t index) const noexcept { return next_[index]; }
-  size_t visit(size_t index) noexcept { return ++seen_[groups_[index]]; }
-
- private:
-  std::vector<size_t> groups_, first_, next_, seen_;
-};
 
 ImportSelector exact_selector(const VersionedImport& chosen) noexcept {
   ImportSelector result;
@@ -104,7 +52,7 @@ ImportSelector exact_selector(const VersionedImport& chosen) noexcept {
 }
 }  // namespace
 
-Result<std::vector<NamedImage>> find_images(const ImageSelector& selector) {
+Result<detail::ResultRows<NamedImage>> find_images(const ImageSelector& selector) {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return admission.error();
 
@@ -113,11 +61,12 @@ Result<std::vector<NamedImage>> find_images(const ImageSelector& selector) {
 #if defined(__linux__) || defined(__ANDROID__)
   struct Context {
     const ImageSelector& selector;
-    std::vector<NamedImage> images;
+    detail::ResultRows<NamedImage> images;
     uintptr_t main_phdr;
     Error error;
   };
-  try {
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults)
+                                        -> Result<detail::ResultRows<NamedImage>> {
     Context ctx{selector, {}, getauxval(AT_PHDR), {}};
     detail::iterate_system_phdr(
         [](dl_phdr_info* info, size_t, void* opaque) -> int {
@@ -141,23 +90,19 @@ Result<std::vector<NamedImage>> find_images(const ImageSelector& selector) {
             }
           }
           if (!match) return 0;
-          try {
-            c.images.push_back(
-                {{static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr, info->dlpi_phnum, 0},
-                 path});
-          } catch (...) {
-            c.error = detail::current_exception_error();
-            return 1;
-          }
-          return 0;
+          c.error = detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+            auto owned = detail::own_image(
+                {static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr, info->dlpi_phnum, 0},
+                path);
+            return owned ? detail::append_row(c.images, std::move(owned.value())) : owned.error();
+          });
+          return c.error ? 1 : 0;
         },
         &ctx);
     if (ctx.error) return ctx.error;
     if (ctx.images.empty()) return Error::Make(ErrorCode::kImageNotFound);
     return std::move(ctx.images);
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 #else
   return Error::Make(ErrorCode::kUnsupportedFormat);
 #endif
@@ -186,23 +131,20 @@ Result<NamedImage> find_image_containing(const void* address) {
   detail::iterate_system_phdr(
       [](dl_phdr_info* info, size_t, void* opaque) -> int {
         auto& c = *static_cast<Context*>(opaque);
-        try {
+        c.error = detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
           ImageView view{static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr, info->dlpi_phnum,
                          0};
           auto contains = detail::image_contains_address(view, c.address);
-          if (!contains) {
-            c.error = contains.error();
-            return 1;
-          }
-          if (!contains.value()) return 0;
+          if (!contains) return contains.error();
+          if (!contains.value()) return Error::Ok();
           ++c.matches;
-          if (c.matches != 1) return 0;
-          c.found = {view, info->dlpi_name ? info->dlpi_name : ""};
-        } catch (...) {
-          c.error = detail::current_exception_error();
-          return 1;
-        }
-        return 0;
+          if (c.matches != 1) return Error::Ok();
+          auto owned = detail::own_image(view, info->dlpi_name ? info->dlpi_name : "");
+          if (!owned) return owned.error();
+          c.found = std::move(owned.value());
+          return Error::Ok();
+        });
+        return c.error ? 1 : 0;
       },
       &ctx);
   if (ctx.error) return ctx.error;
@@ -272,17 +214,19 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
   if (Error e = detail::process_entry()) return e;
   if (failed_target) *failed_target = ~size_t{0};
   if (targets == nullptr || count == 0) return Error::Make(ErrorCode::kInvalidArgument);
-  try {
-    OperationImages images(count, [&](size_t i) { return targets[i].image; });
-    std::set<uintptr_t> outputs, slots;
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Result<HookPlan> {
+    OperationImages images;
+    if (Error e = images.prepare(count, [&](size_t i) noexcept { return targets[i].image; }))
+      return e;
+    detail::CheckedSet outputs, slots;
     HookPlan plan;
-    plan.targets_.reserve(count);
+    if (Error e = detail::reserve_rows(plan.targets_, count)) return e;
     struct CachedSnapshot {
       ImageView image;
-      std::vector<Result<VersionedImport>> selected;
+      detail::ResultRows<Result<VersionedImport>> selected;
       size_t consumed = 0;
     };
-    std::vector<CachedSnapshot> snapshots;
+    detail::CheckedSmallVec<CachedSnapshot, 0> snapshots;
     for (size_t i = 0; i < count; ++i) {
       if (failed_target) *failed_target = i;
       const auto& target = targets[i];
@@ -293,9 +237,10 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
         return Error::Make(ErrorCode::kInvalidArgument);
       size_t group_size = 1;
       if (images.enabled()) {
-        if (target.out_original &&
-            !outputs.insert(reinterpret_cast<uintptr_t>(target.out_original)).second)
-          return Error::Make(ErrorCode::kInvalidArgument);
+        if (target.out_original) {
+          if (Error e = record_unique(outputs, reinterpret_cast<uintptr_t>(target.out_original)))
+            return e;
+        }
         group_size = images.visit(i);
       } else {
         for (size_t j = 0; j < i; ++j) {
@@ -308,8 +253,9 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
       if (count == 1) {
         auto found = find_import(target.image, target.import);
         if (!found) return found.error();
-        plan.targets_.push_back(
-            {target.image, std::move(found.value()), target.replacement, target.out_original});
+        if (Error e = detail::append_row(plan.targets_, {target.image, std::move(found.value()),
+                                                         target.replacement, target.out_original}))
+          return e;
         continue;
       }
       size_t cached = images.enabled() ? images.group(i) : 0;
@@ -325,27 +271,29 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
             selectors[n++] = targets[j].import;
         auto selected = detail::inspect_selected_imports(target.image, selectors, n);
         if (!selected) return selected.error();
-        snapshots.push_back({target.image, std::move(selected.value()), 0});
+        if (Error e = detail::small_vec_error(
+                snapshots.try_push_back({target.image, std::move(selected.value()), 0})))
+          return e;
       }
       auto& entry = snapshots[cached];
       auto& selected = entry.selected[entry.consumed++];
       if (!selected) return selected.error();
       auto& found = selected.value();
       if (images.enabled()) {
-        if (!slots.insert(found.import.slot_address).second)
-          return Error::Make(ErrorCode::kInvalidArgument);
+        if (Error e = record_unique(slots, found.import.slot_address)) return e;
       } else {
         for (const auto& previous : plan.targets_)
           if (previous.selected.import.slot_address == found.import.slot_address)
             return Error::Make(ErrorCode::kInvalidArgument);
       }
-      plan.targets_.push_back(
-          {target.image, std::move(found), target.replacement, target.out_original});
+      if (Error e = detail::append_row(plan.targets_, {target.image, std::move(found),
+                                                       target.replacement, target.out_original}))
+        return e;
     }
     for (size_t i = 0; i < plan.targets_.size(); ++i) {
       const auto output = reinterpret_cast<uintptr_t>(plan.targets_[i].out_original);
       if (!output) continue;
-      bool overlaps = images.enabled() && slots.find(output) != slots.end();
+      bool overlaps = images.enabled() && slots.contains(output);
       if (!images.enabled())
         for (const auto& target : plan.targets_)
           overlaps |= output == target.selected.import.slot_address;
@@ -354,26 +302,24 @@ Result<HookPlan> build_hook_plan(const HookTarget* targets, size_t count, size_t
         return Error::Make(ErrorCode::kInvalidArgument);
       }
     }
-    plan.paths_.reserve(plan.targets_.size());
+    if (Error e = detail::reserve_rows(plan.paths_, plan.targets_.size())) return e;
     for (size_t i = 0; i < plan.targets_.size(); ++i) {
       size_t previous = images.enabled() ? images.first(i) : 0;
       if (!images.enabled())
         while (previous < i && !same_image(plan.targets_[previous].image, plan.targets_[i].image))
           ++previous;
       if (previous < i) {
-        plan.paths_.emplace_back();  // prepare_session reads the first path for each image.
+        if (Error e = detail::append_row(plan.paths_, {})) return e;
         continue;
       }
       if (failed_target) *failed_target = i;
       auto path = detail::system_image_path(plan.targets_[i].image);
       if (!path) return path.error();
-      plan.paths_.push_back(std::move(path.value()));
+      if (Error e = detail::append_row(plan.paths_, std::move(path.value()))) return e;
     }
     if (failed_target) *failed_target = ~size_t{0};
     return plan;
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 
 Result<HookSession> prepare_session(const HookPlan& plan) {
@@ -382,30 +328,11 @@ Result<HookSession> prepare_session(const HookPlan& plan) {
 
   if (Error e = detail::process_entry()) return e;
   if (plan.targets().empty()) return Error::Make(ErrorCode::kInvalidArgument);
-  try {
-    HookSession session;
-    session.targets_.reserve(plan.targets().size());
-    OperationImages images(plan.targets().size(),
-                           [&](size_t i) { return plan.targets()[i].image; });
-    for (const auto& target : plan.targets()) {
-      size_t group = images.enabled() ? images.group(session.targets_.size()) : 0;
-      if (!images.enabled())
-        for (; group < session.images_.size(); ++group)
-          if (same_image(session.images_[group].image, target.image)) break;
-      if (group == session.images_.size()) {
-        SessionImageResult result;
-        result.image = target.image;
-        session.images_.push_back(std::move(result));
-        const size_t index = session.targets_.size();
-        session.paths_.push_back(index < plan.paths_.size() ? plan.paths_[index] : std::string());
-      }
-      session.images_[group].target_indices.push_back(session.targets_.size());
-      session.targets_.push_back({target, nullptr, {}, {}});
-    }
-    return session;
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  HookSession session;
+  if (Error e = detail::copy_session_rows(plan.targets_, plan.paths_, session.targets_,
+                                          session.images_, session.paths_))
+    return e;
+  return session;
 }
 
 SessionSummary HookSession::install_impl(MapsCache* cache) {
@@ -559,20 +486,23 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
   if (Error e = detail::process_entry()) return e;
   if (failed_target) *failed_target = ~size_t{0};
   if (!targets || count == 0) return Error::Make(ErrorCode::kInvalidArgument);
-  try {
+  return detail::contain_sdk_errors([&]() noexcept(
+                                        detail::kCheckedResults) -> Result<FunctionHookPlan> {
     struct Cached {
       ImageView image;
       detail::FunctionScanSources sources;
       size_t count = 0;
       bool loaded = false;
-      std::vector<Result<FunctionImport>> selected;
+      detail::ResultRows<Result<FunctionImport>> selected;
       size_t consumed = 0;
     };
-    std::vector<Cached> cache;
-    OperationImages images(count, [&](size_t i) { return targets[i].image; });
-    std::set<uintptr_t> outputs, slots;
+    detail::CheckedSmallVec<Cached, 0> cache;
+    OperationImages images;
+    if (Error e = images.prepare(count, [&](size_t i) noexcept { return targets[i].image; }))
+      return e;
+    detail::CheckedSet outputs, slots;
     FunctionHookPlan plan;
-    plan.targets_.reserve(count);
+    if (Error e = detail::reserve_rows(plan.targets_, count)) return e;
     // Validate requests before scanning each group's union of explicit sources.
     for (size_t i = 0; i < count; ++i) {
       if (failed_target) *failed_target = i;
@@ -582,9 +512,10 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
           reinterpret_cast<uintptr_t>(request.out_original) % alignof(void*) != 0)
         return Error::Make(ErrorCode::kInvalidArgument);
       if (images.enabled()) {
-        if (request.out_original &&
-            !outputs.insert(reinterpret_cast<uintptr_t>(request.out_original)).second)
-          return Error::Make(ErrorCode::kInvalidArgument);
+        if (request.out_original) {
+          if (Error e = record_unique(outputs, reinterpret_cast<uintptr_t>(request.out_original)))
+            return e;
+        }
       } else {
         for (size_t j = 0; j < i; ++j)
           if (request.out_original && request.out_original == targets[j].request.out_original)
@@ -594,7 +525,11 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
       if (!images.enabled())
         for (; group < cache.size(); ++group)
           if (same_image(cache[group].image, targets[i].image)) break;
-      if (group == cache.size()) cache.push_back({targets[i].image, {}, 0, false, {}, 0});
+      if (group == cache.size()) {
+        if (Error e = detail::small_vec_error(
+                cache.try_push_back({targets[i].image, {}, 0, false, {}, 0})))
+          return e;
+      }
       if (++cache[group].count > kGroupLimit) return Error::Make(ErrorCode::kInvalidArgument);
       cache[group].sources.include(request.target);
     }
@@ -622,21 +557,22 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
       if (!selected) return selected.error();
       auto& found = selected.value();
       if (images.enabled()) {
-        if (!slots.insert(found.base.import.slot_address).second)
-          return Error::Make(ErrorCode::kInvalidArgument);
+        if (Error e = record_unique(slots, found.base.import.slot_address)) return e;
       } else {
         for (const auto& prior : plan.targets_)
           if (prior.selected.base.import.slot_address == found.base.import.slot_address)
             return Error::Make(ErrorCode::kInvalidArgument);
       }
-      plan.targets_.push_back({target.image, std::move(found), request.replacement,
-                               request.out_original, request.require_current,
-                               request.expected_current});
+      if (Error e = detail::append_row(
+              plan.targets_,
+              {target.image, std::move(found), request.replacement, request.out_original,
+               request.require_current, request.expected_current}))
+        return e;
     }
     for (size_t i = 0; i < plan.targets_.size(); ++i) {
       const auto output = reinterpret_cast<uintptr_t>(plan.targets_[i].out_original);
       if (!output) continue;
-      bool overlaps = images.enabled() && slots.find(output) != slots.end();
+      bool overlaps = images.enabled() && slots.contains(output);
       if (!images.enabled())
         for (const auto& target : plan.targets_)
           overlaps |= output == target.selected.base.import.slot_address;
@@ -645,26 +581,24 @@ Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget* targ
         return Error::Make(ErrorCode::kInvalidArgument);
       }
     }
-    plan.paths_.reserve(plan.targets_.size());
+    if (Error e = detail::reserve_rows(plan.paths_, plan.targets_.size())) return e;
     for (size_t i = 0; i < plan.targets_.size(); ++i) {
       size_t previous = images.enabled() ? images.first(i) : 0;
       if (!images.enabled())
         while (previous < i && !same_image(plan.targets_[previous].image, plan.targets_[i].image))
           ++previous;
       if (previous < i) {
-        plan.paths_.emplace_back();  // prepare_session reads the first path for each image.
+        if (Error e = detail::append_row(plan.paths_, {})) return e;
         continue;
       }
       if (failed_target) *failed_target = i;
       auto path = detail::system_image_path(plan.targets_[i].image);
       if (!path) return path.error();
-      plan.paths_.push_back(std::move(path.value()));
+      if (Error e = detail::append_row(plan.paths_, std::move(path.value()))) return e;
     }
     if (failed_target) *failed_target = ~size_t{0};
     return plan;
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 Result<FunctionHookSession> prepare_function_session(const FunctionHookPlan& plan) {
   yukiplt::detail::OperationGuard admission;
@@ -672,30 +606,11 @@ Result<FunctionHookSession> prepare_function_session(const FunctionHookPlan& pla
 
   if (Error e = detail::process_entry()) return e;
   if (plan.targets().empty()) return Error::Make(ErrorCode::kInvalidArgument);
-  try {
-    FunctionHookSession session;
-    session.targets_.reserve(plan.targets().size());
-    OperationImages images(plan.targets().size(),
-                           [&](size_t i) { return plan.targets()[i].image; });
-    for (const auto& target : plan.targets()) {
-      size_t group = images.enabled() ? images.group(session.targets_.size()) : 0;
-      if (!images.enabled())
-        for (; group < session.images_.size(); ++group)
-          if (same_image(session.images_[group].image, target.image)) break;
-      if (group == session.images_.size()) {
-        FunctionSessionImageResult result;
-        result.image = target.image;
-        session.images_.push_back(std::move(result));
-        const size_t index = session.targets_.size();
-        session.paths_.push_back(index < plan.paths_.size() ? plan.paths_[index] : std::string());
-      }
-      session.images_[group].target_indices.push_back(session.targets_.size());
-      session.targets_.push_back({target, nullptr, {}, {}});
-    }
-    return session;
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  FunctionHookSession session;
+  if (Error e = detail::copy_session_rows(plan.targets_, plan.paths_, session.targets_,
+                                          session.images_, session.paths_))
+    return e;
+  return session;
 }
 
 SessionSummary FunctionHookSession::install_impl(MapsCache* cache) {

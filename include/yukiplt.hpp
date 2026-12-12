@@ -18,7 +18,10 @@
 
 #include "yukiplt.h"
 #if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
+#include "yukiplt/detail/checked_array.hpp"
+#include "yukiplt/detail/checked_map.hpp"
 #include "yukiplt/detail/checked_shared.hpp"
+#include "yukiplt/detail/owned_text.hpp"
 #endif
 
 /// \brief Portable ELF type definitions for YukiPLT.
@@ -767,8 +770,16 @@ struct MapsCacheState;
 struct MapsCacheAccess;
 #if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
 using MapsCacheOwner = CheckedShared<MapsCacheState>;
+using ResultText = OwnedText;
+template <typename T>
+using ResultRows = CheckedSmallVec<T, 0>;
+inline constexpr bool kCheckedResults = true;
 #else
 using MapsCacheOwner = std::shared_ptr<MapsCacheState>;
+using ResultText = std::string;
+template <typename T>
+using ResultRows = std::vector<T>;
+inline constexpr bool kCheckedResults = false;
 #endif
 }  // namespace detail
 
@@ -822,7 +833,7 @@ struct ImageView {
 /// One named YUKIPLT_RELOC_JUMP_SLOT record, copied from DT_JMPREL.
 /// Addresses and indices are diagnostic metadata, not an installation token.
 struct ImportInfo {
-  std::string symbol;
+  detail::ResultText symbol;
   uint32_t symbol_index = 0;
   size_t relocation_index = 0;
   uintptr_t slot_address = 0;
@@ -831,8 +842,8 @@ struct ImportInfo {
 /// Owning, read-only metadata snapshot. Strings survive image unloading;
 /// addresses do not. The snapshot neither pins the image nor owns any slots.
 struct ImportSnapshot {
-  std::vector<ImportInfo> imports;  ///< In DT_JMPREL order, including duplicate names.
-  size_t skipped_relocations = 0;   ///< Non-JUMP_SLOT or symbol-index-zero records.
+  detail::ResultRows<ImportInfo> imports;  ///< In DT_JMPREL order, including duplicate names.
+  size_t skipped_relocations = 0;          ///< Non-JUMP_SLOT or symbol-index-zero records.
 };
 
 // Copy owning JUMP_SLOT metadata without GOT access, permission changes or
@@ -848,9 +859,9 @@ enum class VersionSource : uint8_t { kNone, kNeeded, kDefined };
 
 /// Version metadata declared by this image, not proof of the bound provider.
 struct SymbolVersion {
-  std::string name;
-  std::string dependency;  ///< VERNEED's file; empty for definitions/no version.
-  uint16_t index = 1;      ///< Low 15 bits of VERSYM; 0/1 have no version name.
+  detail::ResultText name;
+  detail::ResultText dependency;  ///< VERNEED's file; empty for definitions/no version.
+  uint16_t index = 1;             ///< Low 15 bits of VERSYM; 0/1 have no version name.
   bool table_present = false;
   bool hidden = false;  ///< VERSYM's high bit, not ELF symbol visibility.
   VersionSource source = VersionSource::kNone;
@@ -862,7 +873,7 @@ struct VersionedImport {
 };
 
 struct VersionedImportSnapshot {
-  std::vector<VersionedImport> imports;
+  detail::ResultRows<VersionedImport> imports;
   size_t skipped_relocations = 0;
 };
 
@@ -1055,7 +1066,7 @@ struct FunctionImport {
 };
 
 struct FunctionImportSnapshot {
-  std::vector<FunctionImport> imports;
+  detail::ResultRows<FunctionImport> imports;
   /// Records outside the scanned function types or with symbol index zero.
   /// A source-only snapshot scans native JUMP_SLOT/GLOB_DAT in every requested
   /// table. A selector can additionally enable R_RISCV_64 for its own sources.
@@ -1392,13 +1403,13 @@ struct ImageSelector {
 };
 struct NamedImage {
   ImageView image;
-  std::string path;
+  detail::ResultText path;
 };
 
 /// Explicit matching of publicly enumerable system images, never implicit
 /// match-all. Empty matches return kImageNotFound. Paths are owned; ImageViews
 /// are not pinned. No promise of visibility into every linker namespace.
-YUKIPLT_API Result<std::vector<NamedImage>> find_images(const ImageSelector& selector);
+YUKIPLT_API Result<detail::ResultRows<NamedImage>> find_images(const ImageSelector& selector);
 
 /// Find one publicly enumerable image whose actual PT_LOAD memory interval
 /// contains address. Holes are excluded, all images are enumerated to reject
@@ -1423,13 +1434,13 @@ struct PlannedTarget {
 class HookSession;
 class HookPlan {
  public:
-  const std::vector<PlannedTarget>& targets() const noexcept { return targets_; }
+  const detail::ResultRows<PlannedTarget>& targets() const noexcept { return targets_; }
 
  private:
   friend Result<HookPlan> build_hook_plan(const HookTarget*, size_t, size_t*);
   friend Result<HookSession> prepare_session(const HookPlan&);
-  std::vector<PlannedTarget> targets_;
-  std::vector<std::string>
+  detail::ResultRows<PlannedTarget> targets_;
+  detail::ResultRows<detail::ResultText>
       paths_;  ///< Per target: only the first target of each image needs its planned path.
 };
 
@@ -1468,7 +1479,7 @@ struct SessionTargetResult {
 };
 struct SessionImageResult {
   ImageView image;
-  std::vector<size_t> target_indices;
+  detail::ResultRows<size_t> target_indices;
   HookHandle handle;
   SessionState state = SessionState::kPrepared;
   Error install_error;
@@ -1494,8 +1505,8 @@ class HookSession {
   HookSession(HookSession&&) noexcept = default;
   HookSession& operator=(HookSession&&) noexcept = default;
 
-  const std::vector<SessionTargetResult>& targets() const noexcept { return targets_; }
-  const std::vector<SessionImageResult>& images() const noexcept { return images_; }
+  const detail::ResultRows<SessionTargetResult>& targets() const noexcept { return targets_; }
+  const detail::ResultRows<SessionImageResult>& images() const noexcept { return images_; }
 
   /// One transaction per image in first-appearance order. Continue after group
   /// errors; no rollback across images. Retry only Prepared/InstallFailed.
@@ -1520,9 +1531,9 @@ class HookSession {
   SessionSummary install_impl(MapsCache*);
   SessionSummary unhook_impl(MapsCache*);
   friend Result<HookSession> prepare_session(const HookPlan&);
-  std::vector<SessionTargetResult> targets_;
-  std::vector<SessionImageResult> images_;
-  std::vector<std::string> paths_;  ///< Per image group: planned system path.
+  detail::ResultRows<SessionTargetResult> targets_;
+  detail::ResultRows<SessionImageResult> images_;
+  detail::ResultRows<detail::ResultText> paths_;  ///< Per image group: planned system path.
 };
 
 /// Copy a validated plan and preallocate every report/group before any write.
@@ -1564,14 +1575,14 @@ struct FunctionPlannedTarget {
 class FunctionHookSession;
 class FunctionHookPlan {
  public:
-  const std::vector<FunctionPlannedTarget>& targets() const noexcept { return targets_; }
+  const detail::ResultRows<FunctionPlannedTarget>& targets() const noexcept { return targets_; }
 
  private:
   friend Result<FunctionHookPlan> build_function_hook_plan(const FunctionHookTarget*, size_t,
                                                            size_t*);
   friend Result<FunctionHookSession> prepare_function_session(const FunctionHookPlan&);
-  std::vector<FunctionPlannedTarget> targets_;
-  std::vector<std::string>
+  detail::ResultRows<FunctionPlannedTarget> targets_;
+  detail::ResultRows<detail::ResultText>
       paths_;  ///< Per target: only the first target of each image needs its planned path.
 };
 /// Read-only owning metadata; never reads GOT or holds an image alive. One
@@ -1589,7 +1600,7 @@ struct FunctionSessionTargetResult {
 };
 struct FunctionSessionImageResult {
   ImageView image;
-  std::vector<size_t> target_indices;
+  detail::ResultRows<size_t> target_indices;
   HookHandle handle;
   SessionState state = SessionState::kPrepared;
   Error install_error;
@@ -1610,8 +1621,10 @@ class FunctionHookSession {
   FunctionHookSession& operator=(const FunctionHookSession&) = delete;
   FunctionHookSession(FunctionHookSession&&) noexcept = default;
   FunctionHookSession& operator=(FunctionHookSession&&) noexcept = default;
-  const std::vector<FunctionSessionTargetResult>& targets() const noexcept { return targets_; }
-  const std::vector<FunctionSessionImageResult>& images() const noexcept { return images_; }
+  const detail::ResultRows<FunctionSessionTargetResult>& targets() const noexcept {
+    return targets_;
+  }
+  const detail::ResultRows<FunctionSessionImageResult>& images() const noexcept { return images_; }
   YUKIPLT_API SessionSummary install();
   YUKIPLT_API SessionSummary install(Error& admission_error);
   YUKIPLT_API SessionSummary unhook();
@@ -1630,9 +1643,9 @@ class FunctionHookSession {
   SessionSummary install_impl(MapsCache*);
   SessionSummary unhook_impl(MapsCache*);
   friend Result<FunctionHookSession> prepare_function_session(const FunctionHookPlan&);
-  std::vector<FunctionSessionTargetResult> targets_;
-  std::vector<FunctionSessionImageResult> images_;
-  std::vector<std::string> paths_;  ///< Per image group: planned system path.
+  detail::ResultRows<FunctionSessionTargetResult> targets_;
+  detail::ResultRows<FunctionSessionImageResult> images_;
+  detail::ResultRows<detail::ResultText> paths_;  ///< Per image group: planned system path.
 };
 YUKIPLT_API Result<FunctionHookSession> prepare_function_session(const FunctionHookPlan&);
 
@@ -1662,8 +1675,8 @@ inline constexpr size_t kNoOriginalIndex = ~size_t{0};
 /// valid until the next mutation of the owning RuleSet.
 struct RuleBinding {
   uint64_t rule_id = 0;
-  ImageView image{};  ///< Instance identity (bias/phdr/phnum/token).
-  std::string path;   ///< Owning path used by the binding's installation.
+  ImageView image{};        ///< Instance identity (bias/phdr/phnum/token).
+  detail::ResultText path;  ///< Owning path used by the binding's installation.
   /// Slot in the rule's out_originals array, or kNoOriginalIndex. A valid index
   /// reserves storage; it does not imply that an original was published.
   size_t original_index = kNoOriginalIndex;
@@ -1700,7 +1713,7 @@ enum class RuleOperationStage : uint32_t {
 struct RuleOperationEvent {
   uint64_t rule_id = 0;
   ImageView image{};
-  std::string path;
+  detail::ResultText path;
   RuleOperationStage stage = RuleOperationStage::kValidate;
   Error error;
   bool attempted = false;
@@ -1723,7 +1736,7 @@ struct RuleOperationEvent {
 /// an identity, not a lifetime guarantee. kImageNotFound enumeration is normal.
 struct RuleOperationReport {
   Error preparation_error;
-  std::vector<RuleOperationEvent> events;
+  detail::ResultRows<RuleOperationEvent> events;
 };
 struct RuleStatistics {
   uint64_t rule_id = 0;
@@ -1855,7 +1868,9 @@ class RuleSet {
   [[nodiscard]] YUKIPLT_API Result<size_t> prune_history();
 
   /// Per-(rule, image instance) results.  Valid until the next mutation.
-  [[nodiscard]] const std::vector<RuleBinding>& bindings() const noexcept { return bindings_; }
+  [[nodiscard]] const detail::ResultRows<RuleBinding>& bindings() const noexcept {
+    return bindings_;
+  }
 
   YUKIPLT_API RuleSummary unhook_cached(MapsCache&, RuleOperationReport& report);
   YUKIPLT_API RuleSummary unhook_cached(MapsCache& cache, RuleOperationReport& report,
@@ -1918,9 +1933,9 @@ class RuleSet {
   struct Rule {
     uint64_t id = 0;
     ImageSelector filter{};
-    std::string filter_name;                  ///< Owns filter.name.
-    FunctionImportSelector selector{};        ///< Points into the owned strings below.
-    std::string symbol, version, dependency;  ///< Owned selector strings.
+    detail::ResultText filter_name;                  ///< Owns filter.name.
+    FunctionImportSelector selector{};               ///< Points into the owned strings below.
+    detail::ResultText symbol, version, dependency;  ///< Owned selector strings.
     void* replacement = nullptr;
     void** out_originals = nullptr;
     size_t capacity = 0;
@@ -1948,9 +1963,9 @@ class RuleSet {
                             RuleOperationStage stage) const;
   void finish_undo_report(RuleOperationReport& report) const;
 
-  std::vector<Rule> rules_;
-  std::vector<RuleBinding> bindings_;
-  std::vector<HookHandle> handles_;  ///< Parallel to bindings_ (HookHandle is move-only).
+  detail::ResultRows<Rule> rules_;
+  detail::ResultRows<RuleBinding> bindings_;
+  detail::ResultRows<HookHandle> handles_;  ///< Parallel to bindings_ (HookHandle is move-only).
   /// (rule id, image instance) -> index of that pair's current binding in
   /// bindings_, so refresh() looks it up in O(1).  A binding superseded
   /// by a re-application stays in bindings_ but leaves the index.
@@ -1979,7 +1994,11 @@ class RuleSet {
   static BindingKey key_of(uint64_t rule_id, const ImageView& image) noexcept {
     return {rule_id, image.load_bias, image.phdr_table, image.phdr_count, image.instance_token};
   }
+#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
+  detail::CheckedMap<BindingKey, size_t, BindingKeyHash> binding_index_;
+#else
   std::unordered_map<BindingKey, size_t, BindingKeyHash> binding_index_;
+#endif
   uint64_t next_rule_id_ = 1;
 };
 
@@ -1994,7 +2013,7 @@ struct CandidatePattern {
 };
 struct FunctionCandidate {
   ImageView image;
-  std::string path;
+  detail::ResultText path;
   FunctionImport selected;
   /// Borrowed strings refer to this candidate. Explicitly build a function
   /// plan/session to install; candidate generation never writes target memory.
@@ -2002,10 +2021,14 @@ struct FunctionCandidate {
 };
 /// The candidate reference is borrowed for this invocation. The host may copy
 /// metadata and reenter library APIs; no linker/op lock is held. Return false
-/// to exclude, or an error to fail the whole expansion. Exceptions are contained
-/// (bad_alloc -> OutOfMemory, other exceptions -> UnsupportedFormat). The host
-/// controls its own policy/work/memory, including regex if desired.
+/// to exclude, or an error to fail the whole expansion. The standalone SDK
+/// contains exceptions (bad_alloc -> OutOfMemory, others -> UnsupportedFormat).
+/// Embedded predicates must report errors through Result without throwing.
+#if (defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED)
+using CandidatePredicate = Result<bool> (*)(const FunctionCandidate&, void* context) noexcept;
+#else
 using CandidatePredicate = Result<bool> (*)(const FunctionCandidate&, void* context);
+#endif
 struct CandidateLimits {
   size_t text_bytes = size_t{8} * 1024 * 1024;
   size_t candidates = 4096;
@@ -2037,13 +2060,13 @@ struct CandidateSelection {
 /// the image before any host callback. This does not eliminate same-path ABA.
 /// Failure returns no partial candidates; host callback side effects, if any,
 /// cannot be undone. Caller keeps supplied images stable for snapshot acquisition.
-YUKIPLT_API Result<std::vector<FunctionCandidate>> expand_function_candidates(
+YUKIPLT_API Result<detail::ResultRows<FunctionCandidate>> expand_function_candidates(
     const NamedImage* images, size_t count, const CandidateSelection& selection);
 /// Same result and callback error codes as expand_function_candidates. When
 /// non-null, diagnostic is written on every return; callback exceptions and
 /// invalid Result<bool> values have cause kHostCallback. Nested diagnosed calls
 /// from the predicate cannot leak their cause into this operation.
-YUKIPLT_API Result<std::vector<FunctionCandidate>> expand_function_candidates_diagnosed(
+YUKIPLT_API Result<detail::ResultRows<FunctionCandidate>> expand_function_candidates_diagnosed(
     const NamedImage* images, size_t count, const CandidateSelection& selection,
     OperationDiagnostic* diagnostic);
 

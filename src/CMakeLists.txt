@@ -11,6 +11,9 @@ target_compile_features(yukiplt PUBLIC cxx_std_17)
 if(YUKIPLT_EMBEDDED)
     target_compile_definitions(yukiplt PUBLIC YUKIPLT_EMBEDDED=1)
     install(FILES "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_shared.hpp"
+        "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_array.hpp"
+        "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/checked_map.hpp"
+        "${PROJECT_SOURCE_DIR}/include/yukiplt/detail/owned_text.hpp"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/yukiplt/detail COMPONENT production)
 endif()
 set_target_properties(yukiplt PROPERTIES

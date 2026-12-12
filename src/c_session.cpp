@@ -9,6 +9,10 @@
 #include "c_session_buffers.hpp"
 #include "yukiplt.hpp"
 
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Embedded C session storage must be compiled with -fno-exceptions"
+#endif
+
 namespace {
 using namespace yukiplt;
 using namespace yukiplt::detail::c_objects;
@@ -30,10 +34,29 @@ static_assert(YUKIPLT_C_SESSION_INVALIDATED == 6 &&
               static_cast<uint32_t>(SessionState::kInvalidated) == 6);
 static_assert(YUKIPLT_C_SESSION_ABANDONED == 7 &&
               static_cast<uint32_t>(SessionState::kAbandoned) == 7);
+// Both alternatives are default-constructed or moved into the owner.
+// Dispatch through pointers so no error path needs bad_variant_access.
+template <typename F, typename A, typename B>
+Error visit_value(F&& visit, std::variant<A, B>& value) {
+  static_assert(std::is_nothrow_move_constructible_v<A> && std::is_nothrow_move_constructible_v<B>);
+  if (auto* first = std::get_if<A>(&value)) return visit(*first);
+  if (auto* second = std::get_if<B>(&value)) return visit(*second);
+  return Error::Make(ErrorCode::kUnsupportedFormat);
+}
+
 struct Plan final : TypedObject<Kind::kPlan> {
+  template <class T>
+  explicit Plan(T&& plan) noexcept : value(std::in_place_type<T>, std::forward<T>(plan)) {
+    static_assert(std::is_nothrow_move_constructible_v<T>);
+  }
   std::variant<HookPlan, FunctionHookPlan> value;
 };
 struct Session final : TypedObject<Kind::kSession> {
+  template <class T>
+  explicit Session(std::in_place_type_t<T> tag) noexcept : value(tag) {
+    static_assert(std::is_nothrow_default_constructible_v<T>);
+    static_assert(std::is_nothrow_move_assignable_v<T>);
+  }
   std::variant<HookSession, FunctionHookSession> value;
   detail::SessionBuffers buffers;
   bool can_destroy() const noexcept override {
@@ -49,7 +72,7 @@ struct Session final : TypedObject<Kind::kSession> {
 };
 template <typename F>
 yukiplt_c_error with_session(const yukiplt_c_session* h, F&& f) noexcept {
-  return boundary([&]() -> Error {
+  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
     if (!h) return Error::Make(ErrorCode::kNullPointer);
     auto value_result = get<Session>(h, Kind::kSession);
     if (!value_result) return value_result.error();
@@ -123,7 +146,7 @@ Error targets_copy(const Row* source, size_t count, yukiplt_c_target_record* row
 enum class Action { kInstall, kUnhook, kAbandon };
 Error operate(Session& owned, Action action, yukiplt_c_summary* out, MapsCache* cache = nullptr) {
   if (!out) return Error::Make(ErrorCode::kNullPointer);
-  return std::visit(
+  return visit_value(
       [&](auto& session) -> Error {
         const auto& groups = session.images();
         for (size_t i = 0; i < groups.size(); ++i) {
@@ -199,9 +222,8 @@ Error build(const Input* input, size_t count, yukiplt_c_plan* out, size_t* faile
   auto result = builder(targets.data(), targets.size(), failed);
   if (!result) return result.error();
   if (failed) *failed = SIZE_MAX;
-  auto value = detail::try_make_shared<Plan>();
+  auto value = detail::try_make_shared<Plan>(std::move(result.value()));
   if (!value) return Error::Make(ErrorCode::kOutOfMemory);
-  value->value = std::move(result.value());
   auto token = publish(value);
   if (!token) return token.error();
   out->token = token.value();
@@ -216,7 +238,7 @@ yukiplt_c_error yukiplt_c_build_plan(const yukiplt_c_hook_target* input, size_t 
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return boundary([&] {
+  return result_boundary([&]() noexcept(detail::kCheckedResults) {
     return build<yukiplt_c_hook_target, HookTarget>(input, count, out, failed, build_hook_plan);
   });
 }
@@ -226,7 +248,7 @@ yukiplt_c_error yukiplt_c_build_function_plan(const yukiplt_c_function_target* i
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return boundary([&] {
+  return result_boundary([&]() noexcept(detail::kCheckedResults) {
     return build<yukiplt_c_function_target, FunctionHookTarget>(input, count, out, failed,
                                                                 build_function_hook_plan);
   });
@@ -236,21 +258,26 @@ yukiplt_c_error yukiplt_c_plan_destroy(yukiplt_c_plan* h) noexcept {
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return boundary(
-      [&] { return h ? destroy(h->token, Kind::kPlan) : Error::Make(ErrorCode::kNullPointer); });
+  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+    return h ? destroy(h->token, Kind::kPlan) : Error::Make(ErrorCode::kNullPointer);
+  });
 }
 yukiplt_c_error yukiplt_c_plan_size(const yukiplt_c_plan* h, size_t* size) noexcept {
   yukiplt::detail::OperationGuard admission;
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return boundary([&]() -> Error {
+  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
     if (!h || !size) return Error::Make(ErrorCode::kNullPointer);
     auto p_result = get<Plan>(h, Kind::kPlan);
     if (!p_result) return p_result.error();
     auto& p = p_result.value();
-    *size = std::visit([](const auto& v) { return v.targets().size(); }, p->value);
-    return Error::Ok();
+    return visit_value(
+        [&](const auto& v) {
+          *size = v.targets().size();
+          return Error::Ok();
+        },
+        p->value);
   });
 }
 yukiplt_c_error yukiplt_c_plan_targets_copy(const yukiplt_c_plan* h, yukiplt_c_target_record* rows,
@@ -259,12 +286,12 @@ yukiplt_c_error yukiplt_c_plan_targets_copy(const yukiplt_c_plan* h, yukiplt_c_t
                                             size_t* required_text) noexcept {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return converted(admission.error());
-  return boundary([&]() -> Error {
+  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
     if (!h) return Error::Make(ErrorCode::kNullPointer);
     auto owned_result = get<Plan>(h, Kind::kPlan);
     if (!owned_result) return owned_result.error();
     auto& owned = owned_result.value();
-    return std::visit(
+    return visit_value(
         [&](const auto& value) {
           const auto& targets = value.targets();
           return targets_copy(targets.data(), targets.size(), rows, capacity, text, text_capacity,
@@ -280,12 +307,12 @@ yukiplt_c_error yukiplt_c_plan_target(const yukiplt_c_plan* h, size_t index,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return boundary([&]() -> Error {
+  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
     if (!h) return Error::Make(ErrorCode::kNullPointer);
     auto p_result = get<Plan>(h, Kind::kPlan);
     if (!p_result) return p_result.error();
     auto& p = p_result.value();
-    return std::visit(
+    return visit_value(
         [&](const auto& v) -> Error {
           if (index >= v.targets().size()) return Error::Make(ErrorCode::kOutOfBounds);
           size_t count;
@@ -301,18 +328,21 @@ yukiplt_c_error yukiplt_c_prepare_session(const yukiplt_c_plan* h,
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return boundary([&]() -> Error {
+  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
     if (!h || !out) return Error::Make(ErrorCode::kNullPointer);
     if (out->token) return invalid();
     auto p_result = get<Plan>(h, Kind::kPlan);
     if (!p_result) return p_result.error();
     auto& p = p_result.value();
-    auto owned = detail::try_make_shared<Session>();
-    if (!owned) return Error::Make(ErrorCode::kOutOfMemory);
-    auto error = std::visit(
+    detail::CheckedShared<Session> owned;
+    auto error = visit_value(
         [&](const auto& plan) -> Error {
+          constexpr bool legacy = std::is_same_v<std::decay_t<decltype(plan)>, HookPlan>;
+          using T = std::conditional_t<legacy, HookSession, FunctionHookSession>;
+          owned = detail::try_make_shared<Session>(std::in_place_type<T>);
+          if (!owned) return Error::Make(ErrorCode::kOutOfMemory);
           auto result = [&] {
-            if constexpr (std::is_same_v<std::decay_t<decltype(plan)>, HookPlan>)
+            if constexpr (legacy)
               return prepare_session(plan);
             else
               return prepare_function_session(plan);
@@ -321,7 +351,9 @@ yukiplt_c_error yukiplt_c_prepare_session(const yukiplt_c_plan* h,
           if (auto e =
                   owned->buffers.prepare(result.value().images(), result.value().targets().size()))
             return e;
-          owned->value = std::move(result.value());
+          auto* destination = std::get_if<T>(&owned->value);
+          if (!destination) return Error::Make(ErrorCode::kUnsupportedFormat);
+          *destination = std::move(result.value());
           return Error::Ok();
         },
         p->value);
@@ -337,8 +369,9 @@ yukiplt_c_error yukiplt_c_session_destroy(yukiplt_c_session* h) noexcept {
   if (admission.error())
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
-  return boundary(
-      [&] { return h ? destroy(h->token, Kind::kSession) : Error::Make(ErrorCode::kNullPointer); });
+  return result_boundary([&]() noexcept(detail::kCheckedResults) {
+    return h ? destroy(h->token, Kind::kSession) : Error::Make(ErrorCode::kNullPointer);
+  });
 }
 yukiplt_c_error yukiplt_c_session_install(yukiplt_c_session* h, yukiplt_c_summary* out) noexcept {
   yukiplt::detail::OperationGuard admission;
@@ -369,13 +402,13 @@ yukiplt_c_error yukiplt_c_session_size(const yukiplt_c_session* h, size_t* targe
 
   return with_session(h, [&](Session& s) -> Error {
     if (!targets || !groups) return Error::Make(ErrorCode::kNullPointer);
-    std::visit(
+    return visit_value(
         [&](const auto& v) {
           *targets = v.targets().size();
           *groups = v.images().size();
+          return Error::Ok();
         },
         s.value);
-    return Error::Ok();
   });
 }
 yukiplt_c_error yukiplt_c_session_targets_copy(const yukiplt_c_session* h,
@@ -385,12 +418,12 @@ yukiplt_c_error yukiplt_c_session_targets_copy(const yukiplt_c_session* h,
                                                size_t* required_text) noexcept {
   yukiplt::detail::OperationGuard admission;
   if (admission.error()) return converted(admission.error());
-  return boundary([&]() -> Error {
+  return result_boundary([&]() noexcept(detail::kCheckedResults) -> Error {
     if (!h) return Error::Make(ErrorCode::kNullPointer);
     auto owned_result = get<Session>(h, Kind::kSession);
     if (!owned_result) return owned_result.error();
     auto& owned = owned_result.value();
-    return std::visit(
+    return visit_value(
         [&](const auto& value) {
           const auto& targets = value.targets();
           return targets_copy(targets.data(), targets.size(), rows, capacity, text, text_capacity,
@@ -407,7 +440,7 @@ yukiplt_c_error yukiplt_c_session_target(const yukiplt_c_session* h, size_t inde
     return {static_cast<uint32_t>(admission.error().code), admission.error().sys_errno};
 
   return with_session(h, [&](Session& s) -> Error {
-    return std::visit(
+    return visit_value(
         [&](const auto& v) -> Error {
           if (index >= v.targets().size()) return Error::Make(ErrorCode::kOutOfBounds);
           size_t count;
@@ -427,7 +460,7 @@ yukiplt_c_error yukiplt_c_session_group_copy(const yukiplt_c_session* h, size_t 
   return with_session(h, [&](Session& s) -> Error {
     if (!out || !required) return Error::Make(ErrorCode::kNullPointer);
     if (!indices && capacity) return invalid();
-    return std::visit(
+    return visit_value(
         [&](const auto& v) -> Error {
           if (index >= v.images().size()) return Error::Make(ErrorCode::kOutOfBounds);
           const auto& g = v.images()[index];
@@ -452,7 +485,7 @@ yukiplt_c_error yukiplt_c_session_recovery(const yukiplt_c_session* h, size_t in
   return with_session(h, [&](Session& s) -> Error {
     if (!out || !required) return Error::Make(ErrorCode::kNullPointer);
     if (!pages && capacity) return invalid();
-    return std::visit(
+    return visit_value(
         [&](const auto& v) -> Error {
           if (index >= v.images().size()) return Error::Make(ErrorCode::kOutOfBounds);
           const auto& g = v.images()[index];

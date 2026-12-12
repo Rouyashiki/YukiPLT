@@ -17,7 +17,7 @@ namespace yukiplt::detail::c_copy {
 
 class BindingRows {
  public:
-  [[nodiscard]] Error assign(const std::vector<RuleBinding>& bindings) noexcept {
+  [[nodiscard]] Error assign(const ResultRows<RuleBinding>& bindings) noexcept {
     size_t bytes = 0;
     for (const auto& binding : bindings) {
       if (!append_size(bytes, binding.path)) return Error::Make(ErrorCode::kIntegerOverflow);
@@ -52,6 +52,7 @@ class BindingRows {
                          required_count, required_text, sizes_only))
       return e;
     if (sizes_only || rows_.empty()) return Error::Ok();
+    if (!rows || !text) return Error::Make(ErrorCode::kOutOfBounds);
     std::memcpy(rows, rows_.data(), rows_.size() * sizeof(*rows));
     std::memcpy(text, text_.data(), text_.size());
     return Error::Ok();

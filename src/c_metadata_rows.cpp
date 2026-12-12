@@ -44,7 +44,7 @@ struct StoredRows final : TypedObject<K> {
 using Images = StoredRows<Kind::kImages, ImageRows>;
 using Imports = StoredRows<Kind::kImports, ImportRows>;
 using Bindings = StoredRows<Kind::kBindings, BindingRows>;
-using Candidates = StoredRows<Kind::kCandidates, std::vector<FunctionCandidate>>;
+using Candidates = StoredRows<Kind::kCandidates, yukiplt::detail::ResultRows<FunctionCandidate>>;
 
 template <typename Owner, typename T, typename H>
 Error publish_rows(T&& rows, H* out) noexcept {
@@ -60,6 +60,8 @@ Error publish_rows(T&& rows, H* out) noexcept {
 template <typename T>
 struct RowView {
   explicit RowView(const std::vector<T>& rows) noexcept : first(rows.data()), count(rows.size()) {}
+  explicit RowView(const detail::CheckedSmallVec<T, 0>& rows) noexcept
+      : first(rows.data()), count(rows.size()) {}
   explicit RowView(const T& row) noexcept : first(&row), count(1) {}
   const T* begin() const noexcept { return first; }
   const T* end() const noexcept { return count ? first + count : first; }
@@ -77,10 +79,10 @@ Error save_rows(ImageRows&& rows, yukiplt_c_image_list* out) noexcept {
 Error save_rows(ImportRows&& rows, yukiplt_c_import_snapshot* out) noexcept {
   return publish_rows<Imports>(std::move(rows), out);
 }
-Error save_rows(std::vector<FunctionCandidate>&& rows, yukiplt_c_candidates* out) noexcept {
+Error save_rows(ResultRows<FunctionCandidate>&& rows, yukiplt_c_candidates* out) noexcept {
   return publish_rows<Candidates>(std::move(rows), out);
 }
-Error save_rows(const std::vector<RuleBinding>& rows, yukiplt_c_bindings* out) noexcept {
+Error save_rows(const ResultRows<RuleBinding>& rows, yukiplt_c_bindings* out) noexcept {
   c_copy::BindingRows snapshot;
   if (Error error = snapshot.assign(rows)) return error;
   return publish_rows<Bindings>(std::move(snapshot), out);
@@ -127,7 +129,7 @@ yukiplt_c_error yukiplt_c_image_list_copy(const yukiplt_c_image_list* handle,
       return Error::Ok();
     };
     if (auto* item = std::get_if<NamedImage>(&images.value)) return copy(RowView{*item});
-    if (auto* items = std::get_if<std::vector<NamedImage>>(&images.value))
+    if (auto* items = std::get_if<detail::ResultRows<NamedImage>>(&images.value))
       return copy(RowView{*items});
     return Error::Make(ErrorCode::kUnsupportedFormat);
   });

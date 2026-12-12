@@ -122,8 +122,17 @@ struct FunctionScanView {
   CheckedSmallVec<FunctionRelocView, 0> records;
   size_t skipped_relocations = 0;
 };
-VersionedImport own_import(const VersionedImportView&);
-FunctionImport own_import(const FunctionImportView&);
+Result<VersionedImport> own_import(const VersionedImportView&) noexcept(kCheckedResults);
+Result<FunctionImport> own_import(const FunctionImportView&) noexcept(kCheckedResults);
+inline VersionedImportView borrow_import(const VersionedImport& entry) noexcept {
+  const auto& i = entry.import;
+  const auto& v = entry.version;
+  return {{i.symbol, i.symbol_index, i.relocation_index, i.slot_address},
+          {v.name, v.dependency, v.index, v.table_present, v.hidden, v.source}};
+}
+inline FunctionImportView borrow_import(const FunctionImport& entry) noexcept {
+  return {borrow_import(entry.base), entry.source, entry.relocation_type, entry.symbol_type};
+}
 Result<VersionedScanView> scan_versioned_views(const InspectedImage&,
                                                CauseContext* = nullptr) noexcept;
 // Batch scratch records may be grouped by name after validating them in relocation order.
@@ -155,11 +164,12 @@ Result<FunctionImportSnapshot> find_function_imports_at_path(const ImageView&, c
                                                              size_t*);
 
 // Selection and owning copies finish before the inspection window closes.
-Result<std::vector<Result<VersionedImport>>> inspect_selected_imports(const ImageView&,
-                                                                      const ImportSelector*,
+Result<ResultRows<Result<VersionedImport>>> inspect_selected_imports(const ImageView&,
+                                                                     const ImportSelector*, size_t);
+Result<ResultRows<Result<FunctionImport>>> inspect_selected_functions(const ImageView&,
+                                                                      FunctionScanSources,
+                                                                      const FunctionImportSelector*,
                                                                       size_t);
-Result<std::vector<Result<FunctionImport>>> inspect_selected_functions(
-    const ImageView&, FunctionScanSources, const FunctionImportSelector*, size_t);
 // The caller keeps the image stable until all borrowed text has been consumed.
 // Visitors return errors directly. A successful walk validates the entire table.
 using ImportVisitor = Error (*)(void*, const ImportView&) noexcept;
@@ -220,10 +230,9 @@ Result<size_t> select_function_reloc(const RawFunctionSnapshot& scan,
                                      const FunctionImportSelector& selector);
 
 // Adapters debit their temporary metadata before entering the same scanner.
-Result<std::vector<FunctionCandidate>> expand_candidates_budgeted(const NamedImage*, size_t,
-                                                                  const CandidateSelection&,
-                                                                  ScanBudget&,
-                                                                  OperationDiagnostic*);
+Result<ResultRows<FunctionCandidate>> expand_candidates_budgeted(const NamedImage*, size_t,
+                                                                 const CandidateSelection&,
+                                                                 ScanBudget&, OperationDiagnostic*);
 }  // namespace yukiplt::detail
 
 #endif  // YUKIPLT_IMPORTS_HPP_

@@ -4,13 +4,16 @@
 #include "registry.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 
 #include "common.hpp"
 #include "maps_cache.hpp"
 #include "memory.hpp"
 #include "random_word.hpp"
 #include "registry_access.hpp"
+
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Registry storage must be compiled with -fno-exceptions"
+#endif
 
 namespace yukiplt::detail {
 
@@ -114,16 +117,30 @@ void Registry::index_erase_record(const Record& r, uint32_t record) noexcept {
   for (const SlotRecord& s : r.slots) index_erase(s.address, record);
 }
 
-void Registry::index_reserve(size_t extra) {
-  const size_t needed = index_used_ + extra;
-  size_t cap = index_.size();
-  if (cap != 0 && needed * 2 <= cap) return;
-  if (cap == 0) cap = 16;
-  while (needed * 2 > cap) cap *= 2;
-  SmallVec<IndexEntry, 16> table;
-  table.reserve(cap);
-  for (size_t i = 0; i < cap; ++i) table.push_back(IndexEntry{});  // reserved: no throw
-  // Rehash the live entries into the new table (nothing can throw from here).
+namespace {
+// Both tables cap their load factor at one half. Compute the new size before
+// allocating so a failed growth leaves all existing entries in place.
+template <typename T>
+Error prepare_table(CheckedSmallVec<T, 16>& table, size_t current, size_t used,
+                    size_t extra) noexcept {
+  constexpr size_t limit = CheckedSmallVec<T, 16>::max_size();
+  if (used > limit / 2 || extra > limit / 2 - used) return Error::Make(ErrorCode::kIntegerOverflow);
+  const size_t needed = (used + extra) * 2;
+  if (needed <= current) return Error::Ok();
+  size_t cap = current ? current : 16;
+  while (cap < needed) {
+    if (cap > limit / 2) return Error::Make(ErrorCode::kIntegerOverflow);
+    cap *= 2;
+  }
+  return small_vec_error(table.try_resize(cap));
+}
+}  // namespace
+
+Error Registry::index_reserve(size_t extra) noexcept {
+  CheckedSmallVec<IndexEntry, 16> table;
+  if (Error e = prepare_table(table, index_.size(), index_used_, extra)) return e;
+  if (table.empty()) return Error::Ok();
+  const size_t cap = table.size();
   const size_t mask = cap - 1;
   for (const IndexEntry& e : index_) {
     if (e.address == 0) continue;
@@ -132,6 +149,7 @@ void Registry::index_reserve(size_t extra) {
     table[i] = e;
   }
   index_ = std::move(table);
+  return Error::Ok();
 }
 
 namespace {
@@ -146,20 +164,11 @@ size_t Registry::page_find(uintptr_t page) const noexcept {
   while (pages_[i].owners && pages_[i].address != page) i = (i + 1) & mask;
   return pages_[i].owners ? i : pages_.size();
 }
-void Registry::page_reserve(size_t extra) {
-  if (extra > (std::numeric_limits<size_t>::max() / 2) - pages_used_)
-    throw std::length_error("Registry page capacity");
-  size_t needed = (pages_used_ + extra) * 2;
-  if (needed <= pages_.size()) return;
-  size_t cap = pages_.empty() ? 16 : pages_.size();
-  while (cap < needed) {
-    if (cap > std::numeric_limits<size_t>::max() / 2)
-      throw std::length_error("Registry page capacity");
-    cap *= 2;
-  }
-  SmallVec<PageEntry, 16> next;
-  next.reserve(cap);
-  for (size_t i = 0; i < cap; ++i) next.push_back({});
+Error Registry::page_reserve(size_t extra) noexcept {
+  CheckedSmallVec<PageEntry, 16> next;
+  if (Error e = prepare_table(next, pages_.size(), pages_used_, extra)) return e;
+  if (next.empty()) return Error::Ok();
+  const size_t cap = next.size();
   for (const auto& entry : pages_) {
     if (!entry.owners) continue;
     size_t i = page_hash(entry.address, cap - 1);
@@ -167,6 +176,7 @@ void Registry::page_reserve(size_t extra) {
     next[i] = entry;
   }
   pages_ = std::move(next);
+  return Error::Ok();
 }
 void Registry::page_insert(uintptr_t page) noexcept {
   size_t i = page_hash(page, pages_.size() - 1);
@@ -212,69 +222,71 @@ void Registry::unindex_pages(Record& record) noexcept {
   }
 }
 
-uint64_t Registry::claim(const ImageIdentity& image, const SlotRecord* slots, size_t count,
-                         const char* system_path) {
-  if (slots == nullptr || count == 0 || !salt_ready_ || ids_exhausted_) return kInvalidId;
+Result<uint64_t> Registry::claim(const ImageIdentity& image, const SlotRecord* slots, size_t count,
+                                 const char* system_path) noexcept {
+  if (slots == nullptr || count == 0 || !salt_ready_ || ids_exhausted_)
+    return Error::Make(ErrorCode::kAlreadyHooked);
 
   // No slot may already be owned by a live group (one slot, one owner).  The
   // liveness test and the insert happen under one lock, closing the
   // check-then-insert race against a concurrent claim of the same slot.
   for (size_t i = 0; i < count; ++i) {
-    if (slot_is_live(slots[i].address)) return kInvalidId;
+    if (slot_is_live(slots[i].address)) return Error::Make(ErrorCode::kAlreadyHooked);
   }
 
   // Grow the index before anything else, so inserting below cannot fail.
-  index_reserve(count);
-  SmallVec<uintptr_t, 2> group_pages;
+  if (Error e = index_reserve(count)) return e;
+  CheckedSmallVec<uintptr_t, 2> group_pages;
   const size_t ps = page_size();
-  if (!ps) return kInvalidId;
-  for (size_t i = 0; i < count; ++i) group_pages.push_back(slots[i].address & ~(uintptr_t(ps) - 1));
+  if (!ps) return Error::Make(ErrorCode::kAlreadyHooked);
+  if (Error e = small_vec_error(group_pages.try_reserve(count))) return e;
+  for (size_t i = 0; i < count; ++i)
+    group_pages.push_reserved(slots[i].address & ~(uintptr_t(ps) - 1));
   std::sort(group_pages.begin(), group_pages.end());
-  SmallVec<uintptr_t, 2> unique_pages;
-  for (uintptr_t page : group_pages)
-    if (unique_pages.empty() || unique_pages[unique_pages.size() - 1] != page)
-      unique_pages.push_back(page);
-  page_reserve(unique_pages.size());
+  CheckedSmallVec<uintptr_t, 2> unique_pages;
+  for (uintptr_t page : group_pages) {
+    if (!unique_pages.empty() && unique_pages[unique_pages.size() - 1] == page) continue;
+    if (Error e = small_vec_error(unique_pages.try_push_back(page))) return e;
+  }
+  if (Error e = page_reserve(unique_pages.size())) return e;
 
   if (free_list_.empty()) {
     // Indices stay below 2^31 so a salted id can never equal kInvalidId.
-    if (records_.size() >= kIndexLimit) throw std::length_error("Registry capacity");
+    if (records_.size() >= kIndexLimit) return Error::Make(ErrorCode::kOutOfBounds);
     // Keep the free list able to hold every record without a later allocation,
-    // so freeing a record (finish_restore/release) never throws. Reserve before
+    // so freeing a record (finish_restore/release) never allocates. Reserve before
     // adding the record, so either allocation can fail without losing it.
     const size_t needed = records_.size() + 1;
     if (needed > free_list_.capacity()) {
-      const size_t limit = std::min(size_t{kIndexLimit}, SIZE_MAX / sizeof(uint32_t));
-      if (needed > limit) throw std::length_error("Registry capacity");
+      const size_t limit = std::min(size_t{kIndexLimit}, free_list_.max_size());
+      if (needed > limit) return Error::Make(ErrorCode::kOutOfBounds);
       const size_t capacity = free_list_.capacity();
-      free_list_.reserve(capacity > limit / 2 ? limit : std::max(needed, capacity * 2));
+      const size_t target = capacity > limit / 2 ? limit : std::max(needed, capacity * 2);
+      if (Error e = small_vec_error(free_list_.try_reserve(target))) return e;
     }
     const auto index = static_cast<uint32_t>(records_.size());
     Record record;
     record.generation = generation_floor_;
-    records_.push_back(std::move(record));
-    free_list_.push_back(index);
+    if (Error e = small_vec_error(records_.try_push_back(std::move(record)))) return e;
+    free_list_.push_reserved(index);
   }
 
   const uint32_t index = free_list_[free_list_.size() - 1];
   Record& r = records_[index];
-  // Reserve now, before any memory is modified, so that recording the group's
-  // slots and page residue after the commit cannot throw bad_alloc and leave
-  // the record half-updated (kOutOfMemory contract). Every
-  // residual page is a slot page, so `count` entries bound the residue too.
-  r.slots.reserve(count);
-  r.residue.reserve(count);
-  // Copy while the record is still free. Failure cannot leave an owner, and
-  // moving the prepared string below cannot throw after ownership is published.
-  std::string path(image.instance_token == 0 && system_path ? system_path : "");
-  // Do not consume the free entry or publish ownership until all allocation
-  // has succeeded. An exception leaves this record available for a retry.
+  // Prepare the record while it is still on the free list. Every residual
+  // page belongs to one of these slots, so count also bounds the residue.
+  if (Error e = small_vec_error(r.slots.try_reserve(count))) return e;
+  if (Error e = small_vec_error(r.residue.try_reserve(count))) return e;
+  OwnedText path;
+  if (image.instance_token == 0 && system_path) {
+    if (Error e = small_vec_error(path.try_assign(system_path))) return e;
+  }
   r.slots.clear();
   r.residue.clear();
-  for (size_t i = 0; i < count; ++i) r.slots.push_back(slots[i]);
+  r.slots.append_reserved(slots, count);
   r.pages = std::move(unique_pages);
   r.image = image;
-  r.system_path.swap(path);
+  r.system_path = std::move(path);
   r.diagnostic = {};
   r.state = GroupState::kPrepared;
   r.in_use = true;
@@ -291,6 +303,8 @@ void Registry::advance_generation(Record& record) noexcept {
     ++record.generation;
   }
 }
+
+Error trim_registry_storage() noexcept { return Registry::instance().trim_idle_storage(); }
 
 Error Registry::trim_idle_storage() noexcept {
   for (const auto& record : records_)
@@ -321,12 +335,12 @@ void Registry::mark_indeterminate(uint64_t id, const SlotRecord* slots, size_t c
   if (slots != nullptr) {
     // The written-back slots are the group's own slots with updated values; the
     // addresses (and so the index) do not change.  `count` never exceeds the
-    // reserved capacity, so these push_backs cannot allocate.
+    // reserved capacity.
     r->slots.clear();
-    for (size_t i = 0; i < count; ++i) r->slots.push_back(slots[i]);
+    r->slots.append_reserved(slots, count);
   }
   r->residue.clear();
-  for (size_t i = 0; i < page_count; ++i) r->residue.push_back(pages[i]);
+  r->residue.append_reserved(pages, page_count);
   update_pending(*r, true);
 }
 
@@ -367,19 +381,19 @@ void Registry::finish_restore(uint64_t id, bool released, GroupState not_release
     advance_generation(*r);
     r->slots.clear();
     r->residue.clear();
-    r->system_path.clear();
-    free_list_.push_back(index);
+    r->system_path = {};
+    free_list_.push_reserved(index);
     return;
   }
   r->state = not_released_state;
   if (slots != nullptr) {
     r->slots.clear();
-    for (size_t i = 0; i < slot_count; ++i) r->slots.push_back(slots[i]);
+    r->slots.append_reserved(slots, slot_count);
   }
   if (pages != nullptr) {
     update_pending(*r, false);
     r->residue.clear();
-    for (size_t i = 0; i < page_count; ++i) r->residue.push_back(pages[i]);
+    r->residue.append_reserved(pages, page_count);
     update_pending(*r, true);
   }
 }
@@ -396,16 +410,15 @@ Error Registry::release(uint64_t id) {
   advance_generation(*r);
   r->slots.clear();
   r->residue.clear();
-  r->system_path.clear();
-  free_list_.push_back(index);
+  r->system_path = {};
+  free_list_.push_reserved(index);
   return Error::Ok();
 }
 
-Error Registry::snapshot_path(uint64_t id, std::string& path) const {
+Error Registry::snapshot_path(uint64_t id, OwnedText& path) const noexcept {
   const Record* r = resolve(id);
   if (r == nullptr) return Error::Make(ErrorCode::kInvalidArgument);
-  path = r->system_path;
-  return Error::Ok();
+  return small_vec_error(path.try_assign(r->system_path.view()));
 }
 
 Error Registry::snapshot(uint64_t id, ImageIdentity& image, SlotRecord* slots, size_t cap,

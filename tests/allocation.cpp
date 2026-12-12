@@ -358,24 +358,22 @@ TEST(ImportAllocation, PageIndexGrowthFailureDoesNotPublishClaim) {
     uint64_t existing[8];
     for (size_t i = 0; i < 8; ++i) {
       SlotRecord slot{(i + 16) * ps + 8};
-      existing[i] = reg.claim({}, &slot, 1);
-      ASSERT_NE(existing[i], Registry::kInvalidId);
+      const auto claim = reg.claim({}, &slot, 1);
+      ASSERT_TRUE(claim);
+      existing[i] = claim.value();
     }
     SlotRecord next{32 * ps + 8};
-    uint64_t id = Registry::kInvalidId;
     fail_after = allocation;
-    try {
-      id = reg.claim({}, &next, 1);
-    } catch (const std::bad_alloc&) {
-      ++failures;
-    }
+    const auto claim = reg.claim({}, &next, 1);
     fail_after = -1;
-    if (id == Registry::kInvalidId) {
+    if (!claim) {
+      EXPECT_EQ(claim.error().code, ErrorCode::kOutOfMemory);
+      ++failures;
       EXPECT_EQ(reg.live_count(), 8u);
       EXPECT_FALSE(reg.owns_slot(next.address));
       EXPECT_FALSE(reg.page_pending(next.address & ~(ps - 1)));
     } else {
-      reg.drop(id);
+      reg.drop(claim.value());
       success = true;
     }
     fail_after = 0;

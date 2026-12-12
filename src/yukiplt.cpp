@@ -9,24 +9,28 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <stdexcept>
 #include <string_view>
 
+#include "checked_lock.hpp"
 #include "common.hpp"
 #include "elf.hpp"
 #include "imports.hpp"
 #include "maps_cache.hpp"
 #include "memory.hpp"
 #include "registry.hpp"
+#include "result_storage.hpp"
 #include "system_images.hpp"
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <link.h>
 #include <sys/auxv.h>
 
-#include <exception>
 #endif
 #include "yukiplt.h"
+
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Embedded API implementation must be compiled with -fno-exceptions"
+#endif
 
 namespace yukiplt {
 
@@ -86,23 +90,23 @@ ImageIdentity identity_of(const ImageView& v) noexcept {
 ///
 /// Lock order is linker -> op, never the reverse: the op lock is only ever
 /// taken inside this callback for an image operation, or standalone for a
-/// registry-only operation that never calls dl_*.  dl_iterate_phdr is C, so no
-/// exception may unwind through it: one thrown by the lock or by `fn` is
-/// captured and rethrown after the iteration returns.  Returns true if the
-/// image was found (and `fn` ran).
+/// registry-only operation that never calls dl_*. Return lock and callback
+/// errors separately from an absent image. The callback must never unwind
+/// through a C frame.
 template <typename Fn>
-bool run_on_system_image(const ImageIdentity& want, Fn&& fn, const char* want_path = nullptr,
-                         detail::CauseContext* cause = nullptr) {
-  if (detail::process_entry()) return false;
+Result<bool> run_on_system_image(const ImageIdentity& want, Fn&& fn,
+                                 const char* want_path = nullptr,
+                                 detail::CauseContext* cause = nullptr) {
+  if (Error e = detail::process_entry()) return e;
 #if defined(__linux__) || defined(__ANDROID__)
   struct Ctx {
     const ImageIdentity* want;
     const char* want_path;
     Fn* fn;
     bool matched;
-    bool path_mismatch;
-    std::exception_ptr error;
-  } ctx{&want, want_path, &fn, false, false, nullptr};
+    detail::CauseContext* cause;
+    Error error;
+  } ctx{&want, want_path, &fn, false, cause, {}};
 
   detail::iterate_system_phdr(
       [](struct dl_phdr_info* info, size_t /*size*/, void* p) -> int {
@@ -114,7 +118,6 @@ bool run_on_system_image(const ImageIdentity& want, Fn&& fn, const char* want_pa
         }
         if (c->want_path != nullptr &&
             std::strcmp(info->dlpi_name == nullptr ? "" : info->dlpi_name, c->want_path) != 0) {
-          c->path_mismatch = true;
           return 1;  // Same address, different image: the wanted one is gone.
         }
         ImageView live;
@@ -123,19 +126,21 @@ bool run_on_system_image(const ImageIdentity& want, Fn&& fn, const char* want_pa
         live.phdr_count = info->dlpi_phnum;
         live.instance_token = 0;
         c->matched = true;
-        try {
-          std::lock_guard<std::mutex> lock(detail::op_mutex());  // linker -> op
-          if constexpr (std::is_invocable_v<Fn, const ImageView&, const char*>)
-            (*c->fn)(live, info->dlpi_name == nullptr ? "" : info->dlpi_name);
-          else
-            (*c->fn)(live);
-        } catch (...) {
-          c->error = std::current_exception();
-        }
+        c->error = detail::contain_sdk_errors(
+            [&]() noexcept(detail::kCheckedResults) -> Error {
+              detail::CheckedLock lock(detail::op_mutex());
+              if (Error e = lock.error()) return e;
+              if constexpr (std::is_invocable_v<Fn, const ImageView&, const char*>)
+                (*c->fn)(live, info->dlpi_name == nullptr ? "" : info->dlpi_name);
+              else
+                (*c->fn)(live);
+              return Error::Ok();
+            },
+            c->cause);
         return 1;
       },
       &ctx);
-  if (ctx.error) std::rethrow_exception(ctx.error);
+  if (ctx.error) return ctx.error;
   // Not found under the wanted identity (gone, or another path at the same
   // bias/program headers): the caller reports kImageInvalidated.
   if (!ctx.matched) detail::note_cause(ErrorCause::kIdentityMismatch, cause);
@@ -261,7 +266,8 @@ struct NameRequests {
 };
 
 Error plan_requests(const InspectedImage& img, const HookRequest* reqs, size_t count,
-                    detail::SmallVec<PlannedSlot, 4>& out, detail::CauseContext* cause = nullptr) {
+                    detail::CheckedSmallVec<PlannedSlot, 4>& out,
+                    detail::CauseContext* cause = nullptr) {
   NameRequests matches{reqs, count};
   matches.prepare();
   size_t skipped = 0;
@@ -282,14 +288,16 @@ Error plan_requests(const InspectedImage& img, const HookRequest* reqs, size_t c
       if (previous.address == matches.selected[i])
         return detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
                                   ErrorCause::kDuplicateTarget, cause);
-    out.push_back({matches.selected[i], 0, reinterpret_cast<uintptr_t>(reqs[i].replacement),
-                   reqs[i].out_original, i});
+    if (Error e = detail::small_vec_error(out.try_push_back(
+            {matches.selected[i], 0, reinterpret_cast<uintptr_t>(reqs[i].replacement),
+             reqs[i].out_original, i})))
+      return e;
   }
   return Error::Ok();
 }
 
 Error plan_selected_requests(const InspectedImage& img, const SelectedHookRequest* reqs,
-                             size_t count, detail::SmallVec<PlannedSlot, 4>& out,
+                             size_t count, detail::CheckedSmallVec<PlannedSlot, 4>& out,
                              detail::CauseContext* cause = nullptr) {
   auto snapshot = detail::scan_versioned_views(img, cause);
   if (!snapshot) return snapshot.error();
@@ -316,8 +324,10 @@ Error plan_selected_requests(const InspectedImage& img, const SelectedHookReques
         return detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
                                   ErrorCause::kDuplicateTarget, cause);
     }
-    out.push_back(
-        {address, 0, reinterpret_cast<uintptr_t>(reqs[i].replacement), reqs[i].out_original, i});
+    if (Error e = detail::small_vec_error(
+            out.try_push_back({address, 0, reinterpret_cast<uintptr_t>(reqs[i].replacement),
+                               reqs[i].out_original, i})))
+      return e;
   }
   return Error::Ok();
 }
@@ -325,7 +335,7 @@ Error plan_selected_requests(const InspectedImage& img, const SelectedHookReques
 /// Publish each planned original before the commit makes a replacement
 /// reachable.  Runs from Txn::commit only after every page raise succeeded.
 struct Publication {
-  const detail::SmallVec<PlannedSlot, 4>* planned;
+  const detail::CheckedSmallVec<PlannedSlot, 4>* planned;
 };
 
 void publish_originals(void* context) noexcept {
@@ -340,8 +350,9 @@ void publish_originals(void* context) noexcept {
   }
 }
 
-void write_reports(SlotReport* reports, size_t cap, const detail::SmallVec<PlannedSlot, 4>& planned,
-                   const SlotOp* ops, size_t count) {
+void write_reports(SlotReport* reports, size_t cap,
+                   const detail::CheckedSmallVec<PlannedSlot, 4>& planned, const SlotOp* ops,
+                   size_t count) {
   if (reports == nullptr) return;
   for (size_t i = 0; i < count; ++i) {
     size_t ri = planned[i].report_index;
@@ -362,7 +373,7 @@ HookResult install_planned(const ImageView& view, SlotReport* reports, size_t re
                            PlanFn&& plan_fn, RecoveryDiagnostic* diagnostic = nullptr,
                            const char* system_path = nullptr, detail::CauseContext* cause = nullptr,
                            MapsCache* cache = nullptr) {
-  detail::SmallVec<PlannedSlot, 4> planned;
+  detail::CheckedSmallVec<PlannedSlot, 4> planned;
   Error plan = plan_fn(planned);
   if (plan) return {plan, detail_api::make(detail_api::invalid())};
 
@@ -410,9 +421,9 @@ HookResult install_planned(const ImageView& view, SlotReport* reports, size_t re
     recs[i].replacement = planned[i].replacement;
     slot_addrs[i] = planned[i].address;
   }
-  uint64_t id = reg.claim(identity_of(view), recs, planned.size(), system_path);
-  if (id == Registry::kInvalidId)
-    return {Error::Make(ErrorCode::kAlreadyHooked), detail_api::make(detail_api::invalid())};
+  auto claimed = reg.claim(identity_of(view), recs, planned.size(), system_path);
+  if (!claimed) return {claimed.error(), detail_api::make(detail_api::invalid())};
+  const uint64_t id = claimed.value();
 
   struct ClaimGuard {
     Registry& registry;
@@ -568,7 +579,7 @@ HookResult install_planned(const ImageView& view, SlotReport* reports, size_t re
 /// output checks.
 template <typename Request>
 Error plan_function_requests(const InspectedImage& img, const Request* reqs, size_t count,
-                             detail::SmallVec<PlannedSlot, 4>& out,
+                             detail::CheckedSmallVec<PlannedSlot, 4>& out,
                              detail::CauseContext* cause = nullptr) {
   detail::FunctionScanSources sources;
   for (size_t i = 0; i < count; ++i) {
@@ -616,7 +627,7 @@ Error plan_function_requests(const InspectedImage& img, const Request* reqs, siz
       ps.require_current = reqs[i].require_current;
       ps.expected_current = reqs[i].expected_current;
     }
-    out.push_back(ps);
+    if (Error e = detail::small_vec_error(out.try_push_back(ps))) return e;
   }
   return Error::Ok();
 }
@@ -635,7 +646,7 @@ HookResult install(const ImageView& view, const InspectedImage& img, const HookR
 
   return install_planned(
       view, reports, report_cap,
-      [&](detail::SmallVec<PlannedSlot, 4>& planned) {
+      [&](detail::CheckedSmallVec<PlannedSlot, 4>& planned) {
         Error error = plan_requests(img, reqs, count, planned, cause);
         if (error.ok() && require_nonnull)
           for (auto& slot : planned) slot.reject_zero_original = true;
@@ -658,7 +669,7 @@ HookResult install(const ImageView& view, const InspectedImage& img,
 
   return install_planned(
       view, reports, report_cap,
-      [&](detail::SmallVec<PlannedSlot, 4>& planned) {
+      [&](detail::CheckedSmallVec<PlannedSlot, 4>& planned) {
         return plan_selected_requests(img, selected, count, planned, cause);
       },
       diagnostic, system_path, cause, cache);
@@ -678,7 +689,7 @@ HookResult install(const ImageView& view, const InspectedImage& img,
 
   return install_planned(
       view, reports, report_cap,
-      [&](detail::SmallVec<PlannedSlot, 4>& planned) {
+      [&](detail::CheckedSmallVec<PlannedSlot, 4>& planned) {
         return plan_function_requests(img, reqs, count, planned, cause);
       },
       diagnostic, system_path, cause, cache);
@@ -704,25 +715,21 @@ void HookHandle::warn_if_installed() const noexcept {
   if (id_ == kInvalid) return;
   detail::OperationGuard admission;
   if (admission.error()) return;
-  try {
-    std::unique_lock<std::mutex> lock(detail::op_mutex(), std::try_to_lock);
-    if (!lock.owns_lock()) {
-      std::fprintf(stderr,
-                   "[YukiPLT] WARNING: HookHandle dropped while its state could not be "
-                   "inspected; it may still own an installed hook\n");
-      return;
-    }
-    auto& reg = Registry::instance();
-    // Warn whenever a dropped handle still owns a live replacement — Installed,
-    // or Indeterminate with a slot whose contents are ours — not just Installed.
-    if (reg.owns_live_replacement(id_)) {
-      std::fprintf(stderr,
-                   "[YukiPLT] WARNING: HookHandle dropped while hook is still "
-                   "installed (slot 0x%zx)\n",
-                   static_cast<size_t>(reg.first_slot_of(id_)));
-    }
-  } catch (...) {
-    std::fprintf(stderr, "[YukiPLT] WARNING: HookHandle dropped; state check failed\n");
+  detail::CheckedLock lock(detail::op_mutex(), std::try_to_lock);
+  if (lock.error()) {
+    std::fprintf(stderr,
+                 "[YukiPLT] WARNING: HookHandle dropped while its state could not be "
+                 "inspected; it may still own an installed hook\n");
+    return;
+  }
+  auto& reg = Registry::instance();
+  // Warn whenever a dropped handle still owns a live replacement — Installed,
+  // or Indeterminate with a slot whose contents are ours — not just Installed.
+  if (reg.owns_live_replacement(id_)) {
+    std::fprintf(stderr,
+                 "[YukiPLT] WARNING: HookHandle dropped while hook is still "
+                 "installed (slot 0x%zx)\n",
+                 static_cast<size_t>(reg.first_slot_of(id_)));
   }
 }
 // image_from_soname
@@ -823,41 +830,40 @@ HookResult hook_batch_impl(const ImageView& image, const HookRequest* reqs, size
   if (outputs) return {outputs, detail_api::make(detail_api::invalid())};
 
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
-    try {
-      auto insp = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
-                                  live.instance_token == 0);
-      if (!insp) return {insp.error(), detail_api::make(detail_api::invalid())};
-      if (is_own_image(insp.value())) {
-        detail::note_cause(ErrorCause::kOwnImage, cause);
-        return fail(ErrorCode::kInvalidArgument);
-      }
-      return install(live, insp.value(), reqs, count, reports, count, diagnostic, system_path,
-                     cause, require_nonnull, cache);
-    } catch (...) {
-      // Never unwind through the loader's C callback frame.
-      return HookResult{detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause),
-                        detail_api::make(detail_api::invalid())};
-    }
+    return detail::contain_sdk_errors(
+        [&]() noexcept(detail::kCheckedResults) -> HookResult {
+          auto insp = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                      live.instance_token == 0);
+          if (!insp) return {insp.error(), detail_api::make(detail_api::invalid())};
+          if (is_own_image(insp.value())) {
+            detail::note_cause(ErrorCause::kOwnImage, cause);
+            return fail(ErrorCode::kInvalidArgument);
+          }
+          return install(live, insp.value(), reqs, count, reports, count, diagnostic, system_path,
+                         cause, require_nonnull, cache);
+        },
+        cause);
   };
-  try {
-    if (image.instance_token == 0) {
-      // Keep inspection and installation inside the linker callback, taking op
-      // after linker so unloading cannot invalidate the image during access.
-      HookResult result = fail(ErrorCode::kImageInvalidated);
-      run_on_system_image(
-          identity_of(image),
-          [&](const ImageView& live, const char* path) { result = apply(live, path); },
-          expected_path, cause);
-      return result;
-    }
+  return detail::contain_sdk_errors(
+      [&]() noexcept(detail::kCheckedResults) -> HookResult {
+        if (image.instance_token == 0) {
+          // Keep inspection and installation inside the linker callback, taking op
+          // after linker so unloading cannot invalidate the image during access.
+          HookResult result = fail(ErrorCode::kImageInvalidated);
+          auto matched = run_on_system_image(
+              identity_of(image),
+              [&](const ImageView& live, const char* path) { result = apply(live, path); },
+              expected_path, cause);
+          if (!matched) return HookResult{matched.error(), {}};
+          return result;
+        }
 
-    // Custom image: the caller guarantees it stays mapped (contract).
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
-    return apply(image);
-  } catch (...) {
-    return HookResult{detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause),
-                      detail_api::make(detail_api::invalid())};
-  }
+        // Custom image: the caller guarantees it stays mapped (contract).
+        detail::CheckedLock lock(detail::op_mutex());
+        if (Error e = lock.error()) return HookResult{e, {}};
+        return apply(image);
+      },
+      cause);
 }
 }  // namespace
 
@@ -898,34 +904,35 @@ HookResult hook_imports_impl(const ImageView& image, const char* expected_path,
   Error outputs = validate_outputs(reqs, count, cause);
   if (outputs) return fail(outputs);
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
-    try {
-      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
-                                       live.instance_token == 0);
-      if (!inspected) return fail(inspected.error());
-      if (is_own_image(inspected.value()))
-        return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
-                                       ErrorCause::kOwnImage, cause));
-      return install(live, inspected.value(), reqs, count, reports, count, diagnostic, system_path,
-                     cause, cache);
-    } catch (...) {
-      // Never unwind through the loader's C callback frame.
-      return fail(detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause));
-    }
+    return detail::contain_sdk_errors(
+        [&]() noexcept(detail::kCheckedResults) -> HookResult {
+          auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                           live.instance_token == 0);
+          if (!inspected) return fail(inspected.error());
+          if (is_own_image(inspected.value()))
+            return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
+                                           ErrorCause::kOwnImage, cause));
+          return install(live, inspected.value(), reqs, count, reports, count, diagnostic,
+                         system_path, cause, cache);
+        },
+        cause);
   };
-  try {
-    if (image.instance_token == 0) {
-      auto result = fail(Error::Make(ErrorCode::kImageInvalidated));
-      run_on_system_image(
-          identity_of(image),
-          [&](const ImageView& live, const char* path) { result = apply(live, path); },
-          expected_path, cause);
-      return result;
-    }
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
-    return apply(image);
-  } catch (...) {
-    return fail(detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause));
-  }
+  return detail::contain_sdk_errors(
+      [&]() noexcept(detail::kCheckedResults) -> HookResult {
+        if (image.instance_token == 0) {
+          auto result = fail(Error::Make(ErrorCode::kImageInvalidated));
+          auto matched = run_on_system_image(
+              identity_of(image),
+              [&](const ImageView& live, const char* path) { result = apply(live, path); },
+              expected_path, cause);
+          if (!matched) return HookResult{matched.error(), {}};
+          return result;
+        }
+        detail::CheckedLock lock(detail::op_mutex());
+        if (Error e = lock.error()) return HookResult{e, {}};
+        return apply(image);
+      },
+      cause);
 }
 }  // namespace
 
@@ -980,45 +987,46 @@ HookResult hook_functions_impl(const ImageView& image, const char* expected_path
   Error outputs = validate_outputs(reqs, count, cause);
   if (outputs) return fail(outputs);
   auto apply = [&](const ImageView& live, const char* system_path = nullptr) -> HookResult {
-    try {
-      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
-                                       live.instance_token == 0);
-      if (!inspected) return fail(inspected.error());
-      if (is_own_image(inspected.value()))
-        return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
-                                       ErrorCause::kOwnImage, cause));
-      if constexpr (std::is_same_v<Request, FunctionHookRequestEx>) {
-        return install_planned(
-            live, reports, count,
-            [&](detail::SmallVec<PlannedSlot, 4>& planned) {
-              return plan_function_requests(inspected.value(), reqs, count, planned, cause);
-            },
-            diagnostic, system_path, cause, cache);
-      } else {
-        return install(live, inspected.value(), reqs, count, reports, count, diagnostic,
-                       system_path, cause, cache);
-      }
-    } catch (...) {
-      // Never unwind through the loader's C callback frame.
-      return fail(detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause));
-    }
+    return detail::contain_sdk_errors(
+        [&]() noexcept(detail::kCheckedResults) -> HookResult {
+          auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                           live.instance_token == 0);
+          if (!inspected) return fail(inspected.error());
+          if (is_own_image(inspected.value()))
+            return fail(detail::with_cause(Error::Make(ErrorCode::kInvalidArgument),
+                                           ErrorCause::kOwnImage, cause));
+          if constexpr (std::is_same_v<Request, FunctionHookRequestEx>) {
+            return install_planned(
+                live, reports, count,
+                [&](detail::CheckedSmallVec<PlannedSlot, 4>& planned) {
+                  return plan_function_requests(inspected.value(), reqs, count, planned, cause);
+                },
+                diagnostic, system_path, cause, cache);
+          } else {
+            return install(live, inspected.value(), reqs, count, reports, count, diagnostic,
+                           system_path, cause, cache);
+          }
+        },
+        cause);
   };
-  try {
-    if (image.instance_token == 0) {
-      // Not found, or found at the same address under another name: the image
-      // the caller enumerated is no longer the one loaded there.
-      auto result = fail(Error::Make(ErrorCode::kImageInvalidated));
-      run_on_system_image(
-          identity_of(image),
-          [&](const ImageView& live, const char* path) { result = apply(live, path); },
-          expected_path, cause);
-      return result;
-    }
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
-    return apply(image);
-  } catch (...) {
-    return fail(detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause));
-  }
+  return detail::contain_sdk_errors(
+      [&]() noexcept(detail::kCheckedResults) -> HookResult {
+        if (image.instance_token == 0) {
+          // Not found, or found at the same address under another name: the image
+          // the caller enumerated is no longer the one loaded there.
+          auto result = fail(Error::Make(ErrorCode::kImageInvalidated));
+          auto matched = run_on_system_image(
+              identity_of(image),
+              [&](const ImageView& live, const char* path) { result = apply(live, path); },
+              expected_path, cause);
+          if (!matched) return HookResult{matched.error(), {}};
+          return result;
+        }
+        detail::CheckedLock lock(detail::op_mutex());
+        if (Error e = lock.error()) return HookResult{e, {}};
+        return apply(image);
+      },
+      cause);
 }
 
 }  // namespace
@@ -1151,18 +1159,12 @@ Error do_restore(uint64_t id, HookHandle& handle, bool image_live, SlotReport* r
   for (size_t i = 0; i < page_count; ++i) extra_pages[i] = pages[i].page;
 
   Txn txn(detail::active_ops(), ps, cache_state.get(), true);
-  Error prep;
-  try {
-    prep = txn.prepare(slot_count > 0 ? slot_addrs : nullptr, slot_count,
-                       page_count > 0 ? extra_pages : nullptr, page_count, cause);
-  } catch (...) {
-    // prepare has not changed any slot or page. Restore the exact prior state
-    // and record the same code the public boundary will report.
-    reg.finish_restore(id, false, previous_state, nullptr, 0, nullptr, 0);
-    record({OperationStage::kPrepare,
-            detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause)});
-    throw;
-  }
+  const Error prep = detail::contain_sdk_errors(
+      [&]() noexcept(detail::kCheckedResults) -> Error {
+        return txn.prepare(slot_count > 0 ? slot_addrs : nullptr, slot_count,
+                           page_count > 0 ? extra_pages : nullptr, page_count, cause);
+      },
+      cause);
   if (prep) {
     // A failed/incomplete maps read does not prove unload. Preserve recovery
     // state; custom-image invalidation requires forget_image().
@@ -1361,57 +1363,62 @@ Error unhook_impl(HookHandle& handle, SlotReport* reports, size_t cap,
     return detail::with_cause(Error::Make(ErrorCode::kInvalidArgument), ErrorCause::kHandleInvalid,
                               cause);
   uint64_t id = detail_api::id(handle);
-  try {
-    // Learn the image token first (brief op-lock) so we can pick the lock order.
-    ImageIdentity image;
-    std::string system_path;
-    {
-      std::lock_guard<std::mutex> lock(detail::op_mutex());
-      Error peek = Registry::instance().snapshot(id, image, nullptr, 0, report_count);
-      if (peek)
-        return peek.code == ErrorCode::kInvalidArgument
-                   ? detail::with_cause(peek, ErrorCause::kHandleInvalid, cause)
-                   : peek;
-      // Path copying can fail before do_restore() gets a chance to mirror the
-      // recovery record. Keep its known residue/errno in this call's diagnostic
-      // without changing the Registry's historical failure. finish_diagnostic
-      // supplies this attempt's final error (for example OutOfMemory).
-      if (diagnostic) {
-        Error recorded = Registry::instance().recovery_snapshot(id, *diagnostic, nullptr, 0);
-        if (recorded) return recorded;
-        diagnostic->stage = OperationStage::kPrepare;
-      }
-      if (image.instance_token == 0 && !image.invalidated) {
-        Error path = Registry::instance().snapshot_path(id, system_path);
-        if (path) return path;
-      }
-    }
+  return detail::contain_sdk_errors(
+      [&]() noexcept(detail::kCheckedResults) -> Error {
+        // Learn the image token first (brief op-lock) so we can pick the lock order.
+        ImageIdentity image;
+        detail::OwnedText system_path;
+        {
+          detail::CheckedLock lock(detail::op_mutex());
+          if (Error e = lock.error()) return e;
+          Error peek = Registry::instance().snapshot(id, image, nullptr, 0, report_count);
+          if (peek)
+            return peek.code == ErrorCode::kInvalidArgument
+                       ? detail::with_cause(peek, ErrorCause::kHandleInvalid, cause)
+                       : peek;
+          // Path copying can fail before do_restore() gets a chance to mirror the
+          // recovery record. Keep its known residue/errno in this call's diagnostic
+          // without changing the Registry's historical failure. finish_diagnostic
+          // supplies this attempt's final error (for example OutOfMemory).
+          if (diagnostic) {
+            Error recorded = Registry::instance().recovery_snapshot(id, *diagnostic, nullptr, 0);
+            if (recorded) return recorded;
+            diagnostic->stage = OperationStage::kPrepare;
+          }
+          if (image.instance_token == 0 && !image.invalidated) {
+            Error path = Registry::instance().snapshot_path(id, system_path);
+            if (path) return path;
+          }
+        }
 
-    if (image.instance_token == 0 && !image.invalidated) {
-      // System image: restore inside the linker callback (linker -> op order).
-      Error result = Error::Make(ErrorCode::kImageInvalidated);
-      bool matched = run_on_system_image(
-          image,
-          [&](const ImageView&) {
-            result =
-                do_restore(id, handle, /*image_live=*/true, reports, cap, diagnostic, cause, cache);
-          },
-          system_path.c_str(), cause);
-      if (!matched) {
-        // The image is gone: consume the handle without touching memory.
-        std::lock_guard<std::mutex> lock(detail::op_mutex());
-        return do_restore(id, handle, /*image_live=*/false, reports, cap, diagnostic, cause, cache);
-      }
-      return result;
-    }
+        if (image.instance_token == 0 && !image.invalidated) {
+          // System image: restore inside the linker callback (linker -> op order).
+          Error result = Error::Make(ErrorCode::kImageInvalidated);
+          auto matched = run_on_system_image(
+              image,
+              [&](const ImageView&) {
+                result = do_restore(id, handle, /*image_live=*/true, reports, cap, diagnostic,
+                                    cause, cache);
+              },
+              system_path.c_str(), cause);
+          if (!matched) return matched.error();
+          if (!matched.value()) {
+            // The image is gone: consume the handle without touching memory.
+            detail::CheckedLock lock(detail::op_mutex());
+            if (Error e = lock.error()) return e;
+            return do_restore(id, handle, /*image_live=*/false, reports, cap, diagnostic, cause,
+                              cache);
+          }
+          return result;
+        }
 
-    // Custom image (or already-forgotten): the caller guarantees mapping.
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
-    return do_restore(id, handle, /*image_live=*/true, reports, cap, diagnostic, cause,
-                      image.invalidated ? nullptr : cache);
-  } catch (...) {
-    return detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause);
-  }
+        // Custom image (or already-forgotten): the caller guarantees mapping.
+        detail::CheckedLock lock(detail::op_mutex());
+        if (Error e = lock.error()) return e;
+        return do_restore(id, handle, /*image_live=*/true, reports, cap, diagnostic, cause,
+                          image.invalidated ? nullptr : cache);
+      },
+      cause);
 }
 
 /// Complete an immediate OperationDiagnostic from the operation's recorded
@@ -1537,31 +1544,33 @@ Result<Snapshot> inspect_metadata(const ImageView& image, Collect collect_metada
   // Contain every exception inside the callable as well: it runs inside a C
   // loader callback for system images. Publish only a complete owning result.
   auto collect = [&](const ImageView& live) -> Result<Snapshot> {
-    try {
-      auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
-                                       live.instance_token == 0);
-      if (!inspected) return inspected.error();
-      if constexpr (std::is_invocable_v<Collect, const InspectedImage&, detail::CauseContext*>)
-        return collect_metadata(inspected.value(), cause);
-      else
-        return collect_metadata(inspected.value());
-    } catch (...) {
-      return detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause);
-    }
+    return detail::contain_sdk_errors(
+        [&]() noexcept(detail::kCheckedResults) -> Result<Snapshot> {
+          auto inspected = detail::inspect(live.load_bias, live.phdr_table, live.phdr_count,
+                                           live.instance_token == 0);
+          if (!inspected) return inspected.error();
+          if constexpr (std::is_invocable_v<Collect, const InspectedImage&, detail::CauseContext*>)
+            return collect_metadata(inspected.value(), cause);
+          else
+            return collect_metadata(inspected.value());
+        },
+        cause);
   };
-  try {
-    if (image.instance_token == 0) {
-      Result<Snapshot> result = Error::Make(ErrorCode::kImageInvalidated);
-      run_on_system_image(
-          identity_of(image), [&](const ImageView& live) { result = collect(live); }, expected_path,
-          cause);
-      return result;
-    }
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
-    return collect(image);
-  } catch (...) {
-    return detail::current_exception_error(detail::ExceptionOrigin::kInternal, cause);
-  }
+  return detail::contain_sdk_errors(
+      [&]() noexcept(detail::kCheckedResults) -> Result<Snapshot> {
+        if (image.instance_token == 0) {
+          Result<Snapshot> result = Error::Make(ErrorCode::kImageInvalidated);
+          auto matched = run_on_system_image(
+              identity_of(image), [&](const ImageView& live) { result = collect(live); },
+              expected_path, cause);
+          if (!matched) return matched.error();
+          return result;
+        }
+        detail::CheckedLock lock(detail::op_mutex());
+        if (Error e = lock.error()) return e;
+        return collect(image);
+      },
+      cause);
 }
 }  // namespace
 
@@ -1947,10 +1956,11 @@ Error visit_selected_requests(const Scan& scan, const Selector* selectors, size_
   return {};
 }
 template <typename Owned, typename Scan, typename Selector>
-std::vector<Result<Owned>> select_owned_requests(const Scan& scan, const Selector* selectors,
-                                                 size_t count) {
-  std::vector<Result<Owned>> result;
-  result.reserve(count);
+Result<detail::ResultRows<Result<Owned>>> select_owned_requests(const Scan& scan,
+                                                                const Selector* selectors,
+                                                                size_t count) {
+  detail::ResultBatch<Owned> result;
+  if (auto e = result.reserve(count)) return e;
   uintptr_t slots[64]{};
   auto error = visit_selected_requests<Owned>(
       scan, selectors, count,
@@ -1967,12 +1977,10 @@ std::vector<Result<Owned>> select_owned_requests(const Scan& scan, const Selecto
           slots[i] = entry.import.slot_address;
         for (size_t j = 0; j < i; ++j)
           if (slots[j] == slots[i]) return Error::Make(ErrorCode::kInvalidArgument);
-        result.emplace_back(detail::own_import(entry));
-        return {};
+        return result.append(detail::own_import(entry));
       },
       nullptr, false);
-  if (error) result.emplace_back(error);
-  return result;
+  return std::move(result).finish(error);
 }
 
 template <typename Snapshot, typename Selector>
@@ -2017,7 +2025,7 @@ Result<Snapshot> find_batch(const ImageView& image, const char* path, const Sele
         if (auto e = budget.take_objects<Owned>(count)) return e;
         Snapshot out;
         out.skipped_relocations = scan.value().skipped_relocations;
-        out.imports.reserve(count);
+        if (auto e = detail::reserve_rows(out.imports, count)) return e;
         auto error = visit_selected_requests<Owned>(
             scan.value(), requests, count,
             [&](size_t, const auto& record) -> Error {
@@ -2036,8 +2044,9 @@ Result<Snapshot> find_batch(const ImageView& image, const char* path, const Sele
               for (auto text : {v.import.symbol, v.version.name, v.version.dependency}) {
                 if (auto e = budget.take_bytes(text.size() + 1)) return e;
               }
-              out.imports.emplace_back(detail::own_import(entry));
-              return {};
+              auto row = detail::own_import(entry);
+              if (!row) return row.error();
+              return detail::append_row(out.imports, std::move(row.value()));
             },
             failed_index, true, &budget);
         if (error) return error;
@@ -2102,20 +2111,22 @@ Result<FunctionImportSnapshot> find_function_imports_named(const NamedImage& ima
                                             failed_index);
 }
 
-Result<std::vector<Result<VersionedImport>>> detail::inspect_selected_imports(
+Result<detail::ResultRows<Result<VersionedImport>>> detail::inspect_selected_imports(
     const ImageView& image, const ImportSelector* selectors, size_t count) {
-  return inspect_metadata<std::vector<Result<VersionedImport>>>(
-      image, [&](const InspectedImage& inspected) -> Result<std::vector<Result<VersionedImport>>> {
+  return inspect_metadata<detail::ResultRows<Result<VersionedImport>>>(
+      image,
+      [&](const InspectedImage& inspected) -> Result<detail::ResultRows<Result<VersionedImport>>> {
         auto scan = detail::scan_versioned_views(inspected);
         if (!scan) return scan.error();
         return select_owned_requests<VersionedImport>(scan.value(), selectors, count);
       });
 }
-Result<std::vector<Result<FunctionImport>>> detail::inspect_selected_functions(
+Result<detail::ResultRows<Result<FunctionImport>>> detail::inspect_selected_functions(
     const ImageView& image, FunctionScanSources sources, const FunctionImportSelector* selectors,
     size_t count) {
-  return inspect_metadata<std::vector<Result<FunctionImport>>>(
-      image, [&](const InspectedImage& inspected) -> Result<std::vector<Result<FunctionImport>>> {
+  return inspect_metadata<detail::ResultRows<Result<FunctionImport>>>(
+      image,
+      [&](const InspectedImage& inspected) -> Result<detail::ResultRows<Result<FunctionImport>>> {
         auto scan = detail::scan_function_views(inspected, sources);
         if (!scan) return scan.error();
         return select_owned_requests<FunctionImport>(scan.value(), selectors, count);
@@ -2134,14 +2145,14 @@ Result<detail::RawFunctionSnapshot> detail::inspect_function_relocs(const ImageV
       expected_path, budget == nullptr ? nullptr : budget->cause);
 }
 
-Result<std::string> detail::system_image_path(const ImageView& image) {
-  if (image.instance_token != 0) return std::string();
-  try {
-    Result<std::string> path = Error::Make(ErrorCode::kImageInvalidated);
+Result<detail::ResultText> detail::system_image_path(const ImageView& image) {
+  if (image.instance_token != 0) return ResultText();
+  return contain_sdk_errors([&]() noexcept(kCheckedResults) -> Result<ResultText> {
+    Result<ResultText> path = Error::Make(ErrorCode::kImageInvalidated);
 #if defined(__linux__) || defined(__ANDROID__)
     struct Ctx {
       const ImageView* want;
-      Result<std::string>* out;
+      Result<ResultText>* out;
     } ctx{&image, &path};
     detail::iterate_system_phdr(
         [](struct dl_phdr_info* info, size_t, void* p) -> int {
@@ -2149,19 +2160,18 @@ Result<std::string> detail::system_image_path(const ImageView& image) {
           if (static_cast<uintptr_t>(info->dlpi_addr) != c->want->load_bias ||
               info->dlpi_phdr != c->want->phdr_table || info->dlpi_phnum != c->want->phdr_count)
             return 0;
-          try {
-            *c->out = std::string(info->dlpi_name == nullptr ? "" : info->dlpi_name);
-          } catch (...) {
-            *c->out = detail::current_exception_error();
-          }
+          *c->out = contain_sdk_errors([&]() noexcept(kCheckedResults) -> Result<ResultText> {
+            ResultText text;
+            if (Error e = assign_text(text, info->dlpi_name == nullptr ? "" : info->dlpi_name))
+              return e;
+            return text;
+          });
           return 1;
         },
         &ctx);
 #endif
     return path;
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 
 Error detail::verify_installed_bindings(InstalledBindingVerification* entries, size_t count,
@@ -2174,7 +2184,7 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
   auto cache_state = cache ? detail::MapsCacheAccess::get(*cache) : nullptr;
   if (cache && (!cache_state || cache_state->invalid))
     return Error::Make(ErrorCode::kInvalidArgument);
-  try {
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
     struct Work {
       size_t index;
       SlotRecord slot;
@@ -2192,12 +2202,12 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
                reinterpret_cast<uintptr_t>(b.phdr_table);
       return a.phdr_count < b.phdr_count;
     };
-    std::vector<Work> work;
-    std::vector<Group> groups;
-    std::vector<uintptr_t> addresses;
-    work.reserve(count);
-    groups.reserve(count);
-    addresses.reserve(count);
+    detail::CheckedSmallVec<Work, 0> work;
+    detail::CheckedSmallVec<Group, 0> groups;
+    detail::CheckedSmallVec<uintptr_t, 0> addresses;
+    if (Error e = detail::small_vec_error(work.try_reserve(count))) return e;
+    if (Error e = detail::small_vec_error(groups.try_reserve(count))) return e;
+    if (Error e = detail::small_vec_error(addresses.try_reserve(count))) return e;
     for (size_t i = 0; i < count; ++i) {
       auto& entry = entries[i];
       entry.report = {};
@@ -2207,7 +2217,7 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
         entry.error = Error::Make(ErrorCode::kInvalidArgument);
         continue;
       }
-      work.push_back({i, {}});
+      work.push_reserved({i, {}});
     }
     std::sort(work.begin(), work.end(), [&](const Work& a, const Work& b) {
       return less_image(entries[a.index].image, entries[b.index].image);
@@ -2216,7 +2226,7 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
       const auto& image = entries[work[begin].index].image;
       size_t end = begin + 1;
       while (end < work.size() && !less_image(image, entries[work[end].index].image)) ++end;
-      groups.push_back({image, begin, end});
+      groups.push_reserved({image, begin, end});
       begin = end;
     }
     if (groups.empty()) return Error::Ok();
@@ -2229,7 +2239,8 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
       if (found == groups.end() || less_image(live, found->image)) return Error::Ok();
       // Every Registry read and slot read occurs while this image is held by
       // the linker callback. Never enumerate with op_mutex already held.
-      std::lock_guard<std::mutex> lock(detail::op_mutex());
+      detail::CheckedLock lock(detail::op_mutex());
+      if (Error e = lock.error()) return e;
       addresses.clear();
       for (size_t i = found->begin; i < found->end; ++i) {
         auto& item = work[i];
@@ -2259,11 +2270,13 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
           if (entry.error) continue;
         }
         item.eligible = true;
-        addresses.push_back(item.slot.address);  // capacity reserved before enumeration
+        addresses.push_reserved(item.slot.address);  // capacity reserved before enumeration
       }
       if (addresses.empty()) return Error::Ok();
       std::sort(addresses.begin(), addresses.end());
-      addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+      const auto end = std::unique(addresses.begin(), addresses.end());
+      const size_t kept = static_cast<size_t>(end - addresses.begin());
+      while (addresses.size() > kept) addresses.pop_back();
       const size_t ps = detail::page_size();
       Txn transaction(detail::active_ops(), ps, cache_state.get());
       Error prepared;
@@ -2302,25 +2315,19 @@ Error detail::verify_installed_bindings(InstalledBindingVerification* entries, s
     detail::iterate_system_phdr(
         [](dl_phdr_info* info, size_t, void* opaque) -> int {
           auto& ctx = *static_cast<Context*>(opaque);
-          try {
-            ctx.error = (*ctx.verify)(
+          ctx.error = detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+            return (*ctx.verify)(
                 {static_cast<uintptr_t>(info->dlpi_addr), info->dlpi_phdr, info->dlpi_phnum, 0},
                 info->dlpi_name == nullptr ? "" : info->dlpi_name);
-            if (ctx.error) return 1;
-          } catch (...) {
-            ctx.error = detail::current_exception_error();
-            return 1;
-          }
-          return 0;
+          });
+          return ctx.error ? 1 : 0;
         },
         &context);
     return context.error;
 #else
     return Error::Ok();  // No system images can match on this Host platform.
 #endif
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 
 Error abandon(HookHandle& handle) {
@@ -2329,14 +2336,13 @@ Error abandon(HookHandle& handle) {
 
   if (Error e = detail::process_entry()) return e;
   if (!handle.valid()) return Error::Make(ErrorCode::kInvalidArgument);
-  try {
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return e;
     Error e = Registry::instance().release(detail_api::id(handle));
     if (!e) detail_api::set(handle, detail_api::invalid());
     return e;
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 
 namespace {
@@ -2395,8 +2401,9 @@ static Error query_impl(const HookHandle& handle, SlotReport* out, size_t cap, s
   if (cache && (!state || state->invalid)) return Error::Make(ErrorCode::kInvalidArgument);
   if (!handle.valid()) return Error::Make(ErrorCode::kInvalidArgument);
   const uint64_t id = detail_api::id(handle);
-  try {
-    std::unique_lock<std::mutex> lock(detail::op_mutex());
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return e;
     auto& registry = Registry::instance();
     if (cache) {
       if (Error e = registry.check_cache(id, state.get())) return e;
@@ -2413,11 +2420,11 @@ static Error query_impl(const HookHandle& handle, SlotReport* out, size_t cap, s
     SlotRecord recs[kMaxBatch];
     if (Error e = registry.snapshot(id, image, recs, needed, &n)) return e;
     if (image.instance_token == 0 && !image.invalidated) {
-      std::string system_path;
+      detail::OwnedText system_path;
       if (Error e = registry.snapshot_path(id, system_path)) return e;
       lock.unlock();
       Error result = Error::Ok();
-      bool matched = run_on_system_image(
+      auto matched = run_on_system_image(
           image,
           [&](const ImageView&) {
             // Recheck ownership after the linker -> op lock handoff.
@@ -2430,16 +2437,16 @@ static Error query_impl(const HookHandle& handle, SlotReport* out, size_t cap, s
             result = fill_query(recs, n, /*live_image=*/true, out, needed, state.get());
           },
           system_path.c_str());
-      if (!matched) (void)fill_query(recs, n, /*live_image=*/false, out, needed, state.get());
+      if (!matched) return matched.error();
+      if (!matched.value())
+        (void)fill_query(recs, n, /*live_image=*/false, out, needed, state.get());
       if (result) return result;
     } else {
       if (Error e = fill_query(recs, n, !image.invalidated, out, needed, state.get())) return e;
     }
     if (count) *count = std::min(n, kMaxBatch);
     return Error::Ok();
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 
 Error query(const HookHandle& h, SlotReport* out, size_t cap, size_t* count) {
@@ -2462,13 +2469,12 @@ Error forget_image(const ImageView& custom_image) {
 
   if (Error e = detail::process_entry()) return e;
   if (custom_image.instance_token == 0) return Error::Make(ErrorCode::kInvalidArgument);
-  try {
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return e;
     Registry::instance().forget_custom_image(identity_of(custom_image));
     return Error::Ok();
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 
 Error query_recovery(const HookHandle& handle, RecoveryDiagnostic* diagnostic, ResidualPage* pages,
@@ -2485,13 +2491,12 @@ Error query_recovery_admitted(const AdmittedOperation& admission, const HookHand
   if (diagnostic == nullptr || (pages == nullptr && capacity != 0))
     return Error::Make(ErrorCode::kNullPointer);
   if (!handle.valid()) return Error::Make(ErrorCode::kInvalidArgument);
-  try {
-    std::lock_guard<std::mutex> lock(detail::op_mutex());
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+    detail::CheckedLock lock(detail::op_mutex());
+    if (Error e = lock.error()) return e;
     return Registry::instance().recovery_snapshot(detail_api::id(handle), *diagnostic, pages,
                                                   capacity);
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 }  // namespace detail
 

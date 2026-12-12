@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
+#include <initializer_list>
 #include <mutex>
 #include <type_traits>
 #include <utility>
@@ -52,6 +53,8 @@ using yukiplt::detail::c_objects::Object;
 using yukiplt::detail::c_objects::ObjectTable;
 
 static_assert(std::is_nothrow_constructible_v<CheckedLock, std::mutex&>);
+static_assert(std::is_nothrow_constructible_v<CheckedLock, std::mutex&, std::try_to_lock_t>);
+static_assert(noexcept(std::declval<CheckedLock&>().unlock()));
 static_assert(std::is_nothrow_destructible_v<CheckedLock>);
 static_assert(!std::is_copy_constructible_v<CheckedLock>);
 static_assert(!std::is_move_constructible_v<CheckedLock>);
@@ -68,7 +71,9 @@ void check_guard() {
   {
     CheckedLock lock(mutex);
     check_error(lock.error());
-    assert(!calls.held);
+    lock.unlock();
+    check_error(lock.error());
+    assert(!calls.held && errno == ERANGE);
   }
   assert(calls.locks == 1 && calls.unlocks == 0);
   {
@@ -77,6 +82,56 @@ void check_guard() {
     assert(calls.held == mutex.native_handle() && calls.unlocks == 0);
   }
   assert(!calls.held && calls.locks == 2 && calls.unlocks == 1);
+}
+
+void check_early_unlock() {
+  std::mutex mutex;
+  calls = {};
+  {
+    CheckedLock lock(mutex);
+    assert(lock.error().ok() && calls.held == mutex.native_handle());
+    lock.unlock();
+    assert(lock.error().ok() && !calls.held && calls.unlocks == 1);
+    CheckedLock next(mutex);
+    assert(next.error().ok());
+    lock.unlock();
+    assert(calls.held == mutex.native_handle() && calls.unlocks == 1);
+  }
+  assert(!calls.held && calls.locks == 2 && calls.unlocks == 2);
+}
+
+void check_try_lock() {
+  std::mutex mutex;
+  calls = {};
+  {
+    CheckedLock owner(mutex);
+    assert(owner.error().ok());
+    errno = ERANGE;
+    {
+      CheckedLock busy(mutex, std::try_to_lock);
+      assert(busy.error().code == ErrorCode::kUnsupportedFormat && busy.error().sys_errno == EBUSY);
+      busy.unlock();
+      assert(busy.error().sys_errno == EBUSY && errno == ERANGE);
+    }
+    assert(calls.held == mutex.native_handle() && calls.locks == 1 && !calls.unlocks);
+  }
+  assert(!calls.held && calls.unlocks == 1);
+  for (bool early : {false, true}) {
+    calls = {};
+    {
+      CheckedLock acquired(mutex, std::try_to_lock);
+      assert(acquired.error().ok() && !acquired.error().sys_errno && !calls.locks);
+      // The real try-lock bypasses the blocking lock wrapper. Verify ownership
+      // before tracking its release through the existing unlock wrapper.
+      assert(::pthread_mutex_trylock(mutex.native_handle()) == EBUSY);
+      calls.held = mutex.native_handle();
+      if (early) {
+        acquired.unlock();
+        assert(!calls.held && calls.unlocks == 1);
+      }
+    }
+    assert(!calls.held && calls.unlocks == 1);
+  }
 }
 
 struct Item final : Object {
@@ -126,5 +181,7 @@ void check_table() {
 
 int main() {
   check_guard();
+  check_early_unlock();
+  check_try_lock();
   check_table();
 }

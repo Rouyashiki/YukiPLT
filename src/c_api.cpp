@@ -9,10 +9,14 @@
 #include "checked_lock.hpp"
 #include "common.hpp"
 #include "maps_cache.hpp"
-#include "memory.hpp"
-#include "registry.hpp"
+#include "registry_access.hpp"
+#include "result_storage.hpp"
 #include "yukiplt.h"
 #include "yukiplt.hpp"
+
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Embedded C API must be compiled with -fno-exceptions"
+#endif
 
 namespace {
 using namespace yukiplt;
@@ -187,7 +191,7 @@ Result<NamedImage> named_view(const yukiplt_c_named_image& source) {
   if (source.struct_size != sizeof(yukiplt_c_named_image) || source.image.instance_token != 0)
     return Error::Make(ErrorCode::kInvalidArgument);
   if (source.path == nullptr) return Error::Make(ErrorCode::kNullPointer);
-  return NamedImage{view(source.image), source.path};
+  return detail::own_image(view(source.image), source.path);
 }
 ImportSelector selector(const yukiplt_c_selector& source) noexcept {
   return {
@@ -248,11 +252,7 @@ yukiplt_c_error guarded(const detail::AdmittedOperation& admission, Function fun
     if (diagnostic) diagnostic->cause = ErrorCause::kForkProtocol;
     return converted(e);
   }
-  try {
-    return converted(function());
-  } catch (...) {
-    return converted(detail::current_exception_error());
-  }
+  return converted(detail::contain_sdk_errors(function));
 }
 }  // namespace
 
@@ -409,7 +409,7 @@ yukiplt_c_error yukiplt_c_trim_idle_storage(void) noexcept {
   static_assert(YUKIPLT_C_FEATURE_IDLE_STORAGE == 16);
   detail::CheckedLock lock(detail::op_mutex());
   if (Error e = lock.error()) return converted(e);
-  return converted(detail::Registry::instance().trim_idle_storage());
+  return converted(detail::trim_registry_storage());
 }
 
 int yukiplt_c_has_feature(uint32_t feature_id) noexcept {

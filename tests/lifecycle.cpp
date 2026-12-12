@@ -451,9 +451,13 @@ TEST(Concurrency, ContendedClaimOneOwner) {
         {
           std::lock_guard<std::mutex> lock(op_mutex());
           SlotRecord s[] = {slot(kSlot)};
-          id = reg.claim(img(0x1000), s, 1);
+          const auto claim = reg.claim(img(0x1000), s, 1);
+          if (!claim) {
+            if (claim.error().code != ErrorCode::kAlreadyHooked) bad.fetch_add(1);
+            continue;
+          }
+          id = claim.value();
         }
-        if (id == Registry::kInvalidId) continue;
 
         int now = concurrent_owners.fetch_add(1) + 1;
         int prev_max = max_owners.load();
@@ -505,14 +509,16 @@ SlotRecord slot(uintptr_t addr, uintptr_t orig = 0, uintptr_t repl = 0) {
 TEST(Registry, GenerationRejectsStaleHandle) {
   Registry& reg = Registry::instance();
   SlotRecord s[] = {slot(0x3000)};
-  uint64_t a = reg.claim(sys_image(), s, 1);
-  ASSERT_NE(a, Registry::kInvalidId);
+  const auto a_claim = reg.claim(sys_image(), s, 1);
+  ASSERT_TRUE(a_claim);
+  const auto a = a_claim.value();
   reg.mark_installed(a);
   EXPECT_TRUE(reg.is_installed(a));
   reg.drop(a);
 
-  uint64_t b = reg.claim(sys_image(), s, 1);
-  ASSERT_NE(b, Registry::kInvalidId);
+  const auto b_claim = reg.claim(sys_image(), s, 1);
+  ASSERT_TRUE(b_claim);
+  const auto b = b_claim.value();
   EXPECT_NE(a, b);
   EXPECT_FALSE(reg.is_installed(a));
   ImageIdentity img;
@@ -536,16 +542,18 @@ TEST(Registry, SharedPageIndexSurvivesGrowthDeletionAndRecovery) {
   for (size_t i = 0; i < 100; ++i) {
     pages.push_back((i + 16) * (i + 16) * ps);
     SlotRecord s = slot(pages.back() + 8);
-    auto id = reg.claim(sys_image(), &s, 1);
-    ASSERT_NE(id, Registry::kInvalidId);
+    const auto id_claim = reg.claim(sys_image(), &s, 1);
+    ASSERT_TRUE(id_claim);
+    const auto id = id_claim.value();
     ASSERT_TRUE(reg.bind_cache(id, state).ok());
     reg.mark_installed(id);
     ids.push_back(id);
   }
   const uintptr_t page = pages[50];
   SlotRecord second = slot(page + 16);
-  auto shared = reg.claim(sys_image(), &second, 1);
-  ASSERT_NE(shared, Registry::kInvalidId);
+  const auto shared_claim = reg.claim(sys_image(), &second, 1);
+  ASSERT_TRUE(shared_claim);
+  const auto shared = shared_claim.value();
   ASSERT_TRUE(reg.bind_cache(shared, state).ok());
   reg.mark_installed(shared);
   PageResidueRecord residue{page, kProtRead, EPERM};

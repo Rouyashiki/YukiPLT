@@ -5,16 +5,20 @@
 #include <cstring>
 #include <new>
 #include <optional>
-#include <stdexcept>
 #include <type_traits>
-#include <unordered_set>
 #include <utility>
 
 #include "common.hpp"
 #include "imports.hpp"
 #include "maps_cache.hpp"
+#include "result_storage.hpp"
 #include "system_images.hpp"
 #include "yukiplt.hpp"
+#include "yukiplt/detail/checked_map.hpp"
+
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Embedded rule storage must be compiled with -fno-exceptions"
+#endif
 
 namespace yukiplt {
 
@@ -31,7 +35,8 @@ bool same_image(const ImageView& a, const ImageView& b) noexcept {
 class RefreshImages {
  public:
   template <typename Enumerate>
-  const Result<std::vector<NamedImage>>& get(const ImageSelector& filter, Enumerate enumerate) {
+  Result<const Result<detail::ResultRows<NamedImage>>*> get(const ImageSelector& filter,
+                                                            Enumerate enumerate) {
     auto matches = [&](const Entry& entry) {
       if (entry.filter.match != filter.match) return false;
       if (filter.match == ImageMatch::kLoadBias && entry.filter.load_bias != filter.load_bias)
@@ -43,22 +48,23 @@ class RefreshImages {
     };
     if (!first_) {
       first_.emplace(Entry{filter, enumerate(filter)});
-      return first_->images;
+      return &first_->images;
     }
-    if (matches(*first_)) return first_->images;
+    if (matches(*first_)) return &first_->images;
     for (const auto& entry : entries_)
-      if (matches(entry)) return entry.images;
-    entries_.push_back({filter, enumerate(filter)});
-    return entries_.back().images;
+      if (matches(entry)) return &entry.images;
+    if (Error e = detail::small_vec_error(entries_.try_push_back({filter, enumerate(filter)})))
+      return e;
+    return &entries_[entries_.size() - 1].images;
   }
 
  private:
   struct Entry {
     ImageSelector filter;
-    Result<std::vector<NamedImage>> images;
+    Result<detail::ResultRows<NamedImage>> images;
   };
   std::optional<Entry> first_;
-  std::vector<Entry> entries_;
+  detail::CheckedSmallVec<Entry, 0> entries_;
 };
 
 }  // namespace
@@ -93,7 +99,11 @@ RuleSet::Rule* RuleSet::rule_by_id(uint64_t id) noexcept {
 
 size_t RuleSet::find_binding(uint64_t rule_id, const ImageView& image) const noexcept {
   auto it = binding_index_.find(key_of(rule_id, image));
+#if defined(YUKIPLT_EMBEDDED) && YUKIPLT_EMBEDDED
+  return it ? it->second : ~size_t{0};
+#else
   return it == binding_index_.end() ? ~size_t{0} : it->second;
+#endif
 }
 
 size_t RuleSet::retained_for(uint64_t rule_id, const ImageView* image,
@@ -128,32 +138,32 @@ Result<uint64_t> RuleSet::add_rule(const ImageSelector& filter,
   if (capacity > 0 && (out_originals == nullptr ||
                        reinterpret_cast<uintptr_t>(out_originals) % alignof(void*) != 0))
     return Error::Make(ErrorCode::kInvalidArgument);
-  try {
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Result<uint64_t> {
     Rule rule;
     rule.id = next_rule_id_;
     rule.filter = filter;
-    rule.filter_name = (filter.name != nullptr) ? std::string(filter.name) : std::string();
+    if (Error e = detail::assign_text(rule.filter_name, filter.name ? filter.name : "")) return e;
     rule.selector = selector;
-    rule.symbol = selector.base.symbol;
-    rule.version =
-        (selector.base.version != nullptr) ? std::string(selector.base.version) : std::string();
-    rule.dependency = (selector.base.dependency != nullptr) ? std::string(selector.base.dependency)
-                                                            : std::string();
+    if (Error e = detail::assign_text(rule.symbol, selector.base.symbol)) return e;
+    if (Error e =
+            detail::assign_text(rule.version, selector.base.version ? selector.base.version : ""))
+      return e;
+    if (Error e = detail::assign_text(rule.dependency,
+                                      selector.base.dependency ? selector.base.dependency : ""))
+      return e;
     rule.replacement = replacement;
     rule.out_originals = out_originals;
     rule.capacity = capacity;
     const bool relocating = rules_.size() == rules_.capacity();
-    rules_.push_back(std::move(rule));
+    if (Error e = detail::append_row(rules_, std::move(rule))) return e;
     if (relocating) {
       for (auto& existing : rules_) rebind_selector(existing);
     } else {
-      rebind_selector(rules_.back());
+      rebind_selector(rules_[rules_.size() - 1]);
     }
     ++next_rule_id_;
-    return rules_.back().id;
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+    return rules_[rules_.size() - 1].id;
+  });
 }
 
 Result<uint64_t> RuleSet::add_rule(const ImageSelector& filter, const ImportSelector& selector,
@@ -180,13 +190,45 @@ RuleState install_state(const HookResult& result) noexcept {
   return result.handle.valid() ? RuleState::kIndeterminate : RuleState::kInstallFailed;
 }
 
-// Ensure one more push_back cannot allocate, doubling capacity when full.  May
-// throw std::bad_alloc; called only while nothing is installed yet.
-template <typename Vector>
-void reserve_for_one_more(Vector& v) {
-  if (v.size() < v.capacity()) return;
-  if (v.size() == v.max_size()) throw std::length_error("RuleSet capacity");
-  v.reserve(v.empty() ? 8 : v.size() > v.max_size() / 2 ? v.max_size() : v.size() * 2);
+// All allocation precedes publication of the corresponding owners.
+template <typename T>
+Error reserve_for_one_more(detail::ResultRows<T>& rows) noexcept(detail::kCheckedResults) {
+  if (rows.size() < rows.capacity()) return Error::Ok();
+  if (rows.size() == rows.max_size()) return Error::Make(ErrorCode::kOutOfBounds);
+  const size_t cap = rows.empty()                        ? 8
+                     : rows.size() > rows.max_size() / 2 ? rows.max_size()
+                                                         : rows.size() * 2;
+  return detail::reserve_rows(rows, cap);
+}
+
+template <typename T>
+void publish_row(detail::ResultRows<T>& rows,
+                 typename detail::ResultRows<T>::value_type&& row) noexcept {
+  static_assert(std::is_nothrow_move_constructible_v<T>);
+  if constexpr (detail::kCheckedResults)
+    rows.push_reserved(std::move(row));
+  else
+    rows.push_back(std::move(row));
+}
+
+template <typename Map, typename Key>
+Error set_index(Map& index, const Key& key, size_t value) noexcept(detail::kCheckedResults) {
+  if constexpr (detail::kCheckedResults)
+    return detail::small_vec_error(index.try_insert_or_assign(key, value));
+  else {
+    index.insert_or_assign(key, value);
+    return Error::Ok();
+  }
+}
+
+template <typename Map>
+Error reserve_index(Map& index, size_t count) noexcept(detail::kCheckedResults) {
+  if constexpr (detail::kCheckedResults)
+    return detail::small_vec_error(index.try_reserve(count));
+  else {
+    index.reserve(count);
+    return Error::Ok();
+  }
 }
 
 void read_recovery(const HookHandle& handle, RecoveryDiagnostic& diagnostic) {
@@ -271,7 +313,7 @@ void RuleSet::apply_rule_to_image(Rule& rule, const ImageView& image, const char
   // Prepare the binding and index before installation can publish ownership.
   // Superseded bindings remain history but leave the current index.
   RuleBinding pending;
-  std::string retry_path;
+  detail::ResultText retry_path;
   auto record_prepare_failure = [&](Error error) {
     ++summary.attempted;
     ++summary.failed;
@@ -284,24 +326,29 @@ void RuleSet::apply_rule_to_image(Rule& rule, const ImageView& image, const char
       event->recovery = {};
     }
   };
-  try {
-    if (new_binding) {
-      pending.rule_id = rule.id;
-      pending.image = image;
-      if (path != nullptr) pending.path = path;
-      pending.original_index = slot_index;
-      // Grow geometrically: reserving exactly size()+1 would reallocate (and move
-      // every binding and handle) on each new binding, making refresh quadratic.
-      reserve_for_one_more(bindings_);
-      reserve_for_one_more(handles_);
-      binding_index_[key_of(rule.id, image)] = bindings_.size();
-    } else if (path != nullptr) {
-      // Prepare before install: updating a successful retry must not allocate
-      // after the core has acquired ownership or published an original value.
-      retry_path = path;
-    }
-  } catch (...) {
-    record_prepare_failure(detail::current_exception_error());
+  const auto prepared =
+      detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+        if (new_binding) {
+          pending.rule_id = rule.id;
+          pending.image = image;
+          if (path) {
+            if (Error e = detail::assign_text(pending.path, path)) return e;
+          }
+          pending.original_index = slot_index;
+          // Grow geometrically: reserving exactly size()+1 would reallocate (and move
+          // every binding and handle) on each new binding, making refresh quadratic.
+          if (Error e = reserve_for_one_more(bindings_)) return e;
+          if (Error e = reserve_for_one_more(handles_)) return e;
+          return set_index(binding_index_, key_of(rule.id, image), bindings_.size());
+        } else if (path != nullptr) {
+          // Prepare before install: updating a successful retry must not allocate
+          // after the core has acquired ownership or published an original value.
+          return detail::assign_text(retry_path, path);
+        }
+        return Error::Ok();
+      });
+  if (prepared) {
+    record_prepare_failure(prepared);
     return;
   }
 
@@ -322,10 +369,10 @@ void RuleSet::apply_rule_to_image(Rule& rule, const ImageView& image, const char
     pending.state = capacity_refused ? RuleState::kCapacityExhausted : install_state(result);
     pending.error = result.error;
     pending.install_report = report;
-    bindings_.push_back(std::move(pending));  // reserved above: no throw
-    handles_.push_back(std::move(result.handle));
+    publish_row(bindings_, std::move(pending));
+    publish_row(handles_, std::move(result.handle));
   } else {
-    if (result.ok() || result.handle.valid()) bindings_[existing].path.swap(retry_path);
+    if (result.ok() || result.handle.valid()) bindings_[existing].path = std::move(retry_path);
     bindings_[existing].state =
         capacity_refused ? RuleState::kCapacityExhausted : install_state(result);
     bindings_[existing].error = result.error;
@@ -594,22 +641,24 @@ Result<size_t> RuleSet::prune_history() {
   for (size_t i = 0; i < bindings_.size(); ++i)
     if (removable(i)) ++removed;
   if (removed == 0) return size_t{0};
-  try {
+  return detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Result<size_t> {
     const size_t retained = bindings_.size() - removed;
-    std::vector<size_t> remap(bindings_.size(), ~size_t{0});
+    detail::CheckedSmallVec<size_t, 0> remap;
+    if (Error e = detail::small_vec_error(remap.try_resize(bindings_.size()))) return e;
     size_t next = 0;
-    for (size_t i = 0; i < bindings_.size(); ++i)
-      if (!removable(i)) remap[i] = next++;
-    std::vector<RuleBinding> bindings;
-    std::vector<HookHandle> handles;
+    for (size_t i = 0; i < bindings_.size(); ++i) remap[i] = removable(i) ? ~size_t{0} : next++;
+    decltype(bindings_) bindings;
+    decltype(handles_) handles;
     decltype(binding_index_) index;
-    bindings.reserve(retained);
-    handles.reserve(retained);
-    index.reserve(std::min(retained, binding_index_.size()));
+    if (Error e = detail::reserve_rows(bindings, retained)) return e;
+    if (Error e = detail::reserve_rows(handles, retained)) return e;
+    if (Error e = reserve_index(index, std::min(retained, binding_index_.size()))) return e;
     // Only current mappings may survive: never promote an older historical
     // record to replace a current mapping being removed.
-    for (const auto& entry : binding_index_)
-      if (remap[entry.second] != ~size_t{0}) index.emplace(entry.first, remap[entry.second]);
+    for (const auto& entry : binding_index_) {
+      if (remap[entry.second] == ~size_t{0}) continue;
+      if (Error e = set_index(index, entry.first, remap[entry.second])) return e;
+    }
 
     // All allocation has finished. Move live handles exactly once, without
     // invoking their move-assignment/drop behavior or exposing a partial state.
@@ -618,16 +667,14 @@ Result<size_t> RuleSet::prune_history() {
     static_assert(std::is_nothrow_swappable_v<decltype(binding_index_)>);
     for (size_t i = 0; i < bindings_.size(); ++i) {
       if (remap[i] == ~size_t{0}) continue;
-      bindings.push_back(std::move(bindings_[i]));
-      handles.push_back(std::move(handles_[i]));
+      publish_row(bindings, std::move(bindings_[i]));
+      publish_row(handles, std::move(handles_[i]));
     }
-    bindings_.swap(bindings);
-    handles_.swap(handles);
+    std::swap(bindings_, bindings);
+    std::swap(handles_, handles);
     binding_index_.swap(index);
     return removed;
-  } catch (...) {
-    return detail::current_exception_error();
-  }
+  });
 }
 
 Result<RuleStatistics> RuleSet::statistics(uint64_t rule_id) const noexcept {
@@ -666,71 +713,83 @@ RuleSummary RuleSet::refresh_impl(RuleOperationReport& report, MapsCache* cache,
   if (detail::process_entry()) return {0, 0, 1, 0};
 
   reset_report(report);
-  std::vector<detail::InstalledBindingVerification> verification;
-  std::vector<size_t> verification_events;
-  try {
-    // Finish enumeration and all diagnostic string allocation before the first
-    // installation. An enumeration error belongs to its rule, not to an unload.
-    RefreshImages enumeration_cache;
-    const auto enumerate = [](const ImageSelector& filter) {
-      auto images = detail::active_image_enumerator()(filter);
-      if (!images || images.value().size() < 2) return images;
-      std::unordered_set<BindingKey, BindingKeyHash> seen;
-      auto& list = images.value();
-      const auto end = std::remove_if(list.begin(), list.end(), [&](const NamedImage& named) {
-        return !seen.insert(key_of(0, named.image)).second;
-      });
-      list.erase(end, list.end());
-      return images;
-    };
-    for (auto& rule : rules_) {
-      if (rule.removed) continue;
-      rebind_selector(rule);
-      const auto& images = enumeration_cache.get(rule.filter, enumerate);
-      if (!images) {
-        RuleOperationEvent event;
-        event.rule_id = rule.id;
-        event.stage = RuleOperationStage::kEnumerate;
-        event.error = images.error();
-        report.events.push_back(std::move(event));
-      } else {
-        for (const auto& named : images.value()) {
-          RuleOperationEvent event;
-          event.rule_id = rule.id;
-          event.image = named.image;
-          event.path = named.path;
-          event.stage = RuleOperationStage::kInstall;
-          report.events.push_back(std::move(event));
+  detail::CheckedSmallVec<detail::InstalledBindingVerification, 0> verification;
+  detail::CheckedSmallVec<size_t, 0> verification_events;
+  const Error prepared =
+      detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+        // Finish enumeration and all diagnostic string allocation before the first
+        // installation. An enumeration error belongs to its rule, not to an unload.
+        RefreshImages enumeration_cache;
+        Error storage_error;
+        const auto enumerate = [&](const ImageSelector& filter) {
+          auto images = detail::active_image_enumerator()(filter);
+          if (!images || images.value().size() < 2) return images;
+          detail::CheckedMap<BindingKey, size_t, BindingKeyHash> seen;
+          auto& list = images.value();
+          size_t kept = 0;
+          for (size_t i = 0; i < list.size(); ++i) {
+            const auto key = key_of(0, list[i].image);
+            if (seen.find(key)) continue;
+            storage_error = detail::small_vec_error(seen.try_insert_or_assign(key, kept));
+            if (storage_error) return images;
+            if (kept != i) list[kept] = std::move(list[i]);
+            ++kept;
+          }
+          while (list.size() > kept) list.pop_back();
+          return images;
+        };
+        for (auto& rule : rules_) {
+          if (rule.removed) continue;
+          rebind_selector(rule);
+          auto cached = enumeration_cache.get(rule.filter, enumerate);
+          if (storage_error) return storage_error;
+          if (!cached) return cached.error();
+          const auto& images = *cached.value();
+          if (!images) {
+            RuleOperationEvent event;
+            event.rule_id = rule.id;
+            event.stage = RuleOperationStage::kEnumerate;
+            event.error = images.error();
+            if (Error e = detail::append_row(report.events, std::move(event))) return e;
+          } else {
+            for (const auto& named : images.value()) {
+              RuleOperationEvent event;
+              event.rule_id = rule.id;
+              event.image = named.image;
+              if (Error e = detail::assign_text(event.path, named.path)) return e;
+              event.stage = RuleOperationStage::kInstall;
+              if (Error e = detail::append_row(report.events, std::move(event))) return e;
+            }
+          }
         }
-      }
-    }
-    // No binding/handle storage changes until the batch has returned: its
-    // pointers refer to the existing owning strings and handles. The batch's
-    // own allocation/exception failure also precedes every installation.
-    verification.reserve(report.events.size());
-    verification_events.reserve(report.events.size());
-    for (size_t i = 0; i < report.events.size(); ++i) {
-      auto& event = report.events[i];
-      if (event.stage == RuleOperationStage::kEnumerate || event.image.instance_token != 0)
-        continue;
-      const size_t index = find_binding(event.rule_id, event.image);
-      if (index == ~size_t{0} || bindings_[index].state != RuleState::kInstalled) continue;
-      event.stage = RuleOperationStage::kVerify;
-      event.binding_index = index;
-      verification.push_back({&handles_[index],
-                              event.image,
-                              bindings_[index].path.c_str(),
-                              event.path.c_str(),
-                              {},
-                              {}});
-      verification_events.push_back(i);
-    }
-    if (Error error = detail::verify_installed_bindings(verification.data(), verification.size(),
-                                                        nullptr, cache))
-      return report_failure(report, error, 0);
-  } catch (...) {
-    return report_failure(report, detail::current_exception_error(), 0);
-  }
+        // No binding/handle storage changes until the batch has returned: its
+        // pointers refer to the existing owning strings and handles. The batch's
+        // own allocation failures also precede every installation.
+        if (Error e = detail::small_vec_error(verification.try_reserve(report.events.size())))
+          return e;
+        if (Error e =
+                detail::small_vec_error(verification_events.try_reserve(report.events.size())))
+          return e;
+        for (size_t i = 0; i < report.events.size(); ++i) {
+          auto& event = report.events[i];
+          if (event.stage == RuleOperationStage::kEnumerate || event.image.instance_token != 0)
+            continue;
+          const size_t index = find_binding(event.rule_id, event.image);
+          if (index == ~size_t{0} || bindings_[index].state != RuleState::kInstalled) continue;
+          event.stage = RuleOperationStage::kVerify;
+          event.binding_index = index;
+          verification.push_reserved({&handles_[index],
+                                      event.image,
+                                      bindings_[index].path.c_str(),
+                                      event.path.c_str(),
+                                      {},
+                                      {}});
+          verification_events.push_reserved(i);
+        }
+        return detail::verify_installed_bindings(verification.data(), verification.size(), nullptr,
+                                                 cache);
+      });
+  if (prepared) return report_failure(report, prepared, 0);
   RuleSummary summary;
   for (size_t i = 0; i < verification.size(); ++i) {
     auto& event = report.events[verification_events[i]];
@@ -774,7 +833,7 @@ RuleSummary RuleSet::notify_loaded_impl(const ImageView& image, const char* path
   reset_report(report);
   if (image.instance_token == 0)
     return report_failure(report, Error::Make(ErrorCode::kInvalidArgument), 0);
-  try {
+  const Error error = detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
     for (auto& rule : rules_) {
       if (rule.removed) continue;
       rebind_selector(rule);
@@ -782,12 +841,15 @@ RuleSummary RuleSet::notify_loaded_impl(const ImageView& image, const char* path
       RuleOperationEvent event;
       event.rule_id = rule.id;
       event.image = image;
-      if (path) event.path = path;
+      if (path) {
+        if (Error e = detail::assign_text(event.path, path)) return e;
+      }
       event.stage = RuleOperationStage::kInstall;
-      report.events.push_back(std::move(event));
+      if (Error e = detail::append_row(report.events, std::move(event))) return e;
     }
-  } catch (...) {
-    const Error error = detail::current_exception_error();
+    return Error::Ok();
+  });
+  if (error) {
     size_t retained = 0;
     for (const auto& rule : rules_) {
       if (rule.removed || !filter_matches(rule.filter, image, path)) continue;
@@ -820,33 +882,28 @@ RuleSummary RuleSet::notify_loaded_cached(MapsCache& cache, const ImageView& ima
 Error RuleSet::prepare_undo_report(RuleOperationReport& report, uint64_t rule_id,
                                    const ImageView* image, RuleOperationStage stage) const {
   reset_report(report);
-  try {
-    for (size_t n = bindings_.size(); n-- > 0;) {
-      const auto& binding = bindings_[n];
-      if (!handles_[n].valid() || (rule_id != 0 && binding.rule_id != rule_id) ||
-          (image && !same_image(*image, binding.image)))
-        continue;
-      RuleOperationEvent event;
-      event.rule_id = binding.rule_id;
-      event.image = binding.image;
-      event.path = binding.path;
-      event.stage = stage;
-      event.binding_index = n;
-      event.attempted = true;
-      if (stage == RuleOperationStage::kAbandon) {
-        if (Error error = query_recovery(handles_[n], &event.recovery)) {
-          report.preparation_error = error;
-          report.events.clear();
-          return error;
+  report.preparation_error =
+      detail::contain_sdk_errors([&]() noexcept(detail::kCheckedResults) -> Error {
+        for (size_t n = bindings_.size(); n-- > 0;) {
+          const auto& binding = bindings_[n];
+          if (!handles_[n].valid() || (rule_id != 0 && binding.rule_id != rule_id) ||
+              (image && !same_image(*image, binding.image)))
+            continue;
+          RuleOperationEvent event;
+          event.rule_id = binding.rule_id;
+          event.image = binding.image;
+          if (Error e = detail::assign_text(event.path, binding.path)) return e;
+          event.stage = stage;
+          event.binding_index = n;
+          event.attempted = true;
+          if (stage == RuleOperationStage::kAbandon) {
+            if (Error error = query_recovery(handles_[n], &event.recovery)) return error;
+          }
+          if (Error e = detail::append_row(report.events, std::move(event))) return e;
         }
-      }
-      report.events.push_back(std::move(event));
-    }
-    return Error::Ok();
-  } catch (...) {
-    report.preparation_error = detail::current_exception_error();
-  }
-  report.events.clear();
+        return Error::Ok();
+      });
+  if (report.preparation_error) report.events.clear();
   return report.preparation_error;
 }
 

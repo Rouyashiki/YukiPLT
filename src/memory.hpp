@@ -177,7 +177,8 @@ class Txn {
   ///   - kPermissionDenied  some page is shared, executable or unreadable;
   ///   - kVmaUnavailable    the memory map cannot be read or parsed.
   ///
-  /// May throw std::bad_alloc; call it before any write.
+  /// Scratch allocation failures return kOutOfMemory. Counts that cannot be
+  /// represented return kIntegerOverflow.
   Error prepare(const uintptr_t* slots, size_t slot_count, const uintptr_t* extra_pages = nullptr,
                 size_t extra_count = 0, CauseContext* cause = nullptr, bool read_only = false);
   Error prepare_read_only(const uintptr_t* slots, size_t count) {
@@ -244,9 +245,9 @@ class Txn {
   MapsCacheState* cache_;
   bool recovering_;
   size_t page_size_;
-  SmallVec<Page, 4> pages_;
-  SmallVec<uintptr_t, 8> slots_;    ///< Prepared slots, sorted.
-  SmallVec<uint8_t, 8> slot_seen_;  ///< Scratch for commit's duplicate check.
+  CheckedSmallVec<Page, 4> pages_;
+  CheckedSmallVec<uintptr_t, 8> slots_;    ///< Prepared slots, sorted.
+  CheckedSmallVec<uint8_t, 8> slot_seen_;  ///< Scratch for commit's duplicate check.
   bool read_only_ = false;
   bool prepared_ = false;
   bool committed_ = false;

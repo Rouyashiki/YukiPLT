@@ -7,21 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
 
 #include "common.hpp"
+#include "registry_access.hpp"
 #include "yukiplt.hpp"
-
-namespace yukiplt {
-// Internal access shared by the C++ implementation and the thin C boundary.
-class detail_api {
- public:
-  static HookHandle make(uint64_t id) noexcept { return HookHandle(id); }
-  static uint64_t id(const HookHandle& h) noexcept { return h.id_; }
-  static void set(HookHandle& h, uint64_t id) noexcept { h.id_ = id; }
-  static constexpr uint64_t invalid() noexcept { return HookHandle::kInvalid; }
-};
-}  // namespace yukiplt
+#include "yukiplt/detail/owned_text.hpp"
 
 namespace yukiplt::detail {
 
@@ -71,8 +61,6 @@ struct PageResidueRecord {
 // randomness blocks claims. The salt detects misuse, not a security boundary.
 struct MapsCacheState;
 struct CachedPage;
-Error unhook_for_c(const AdmittedOperation&, MapsCache*, HookHandle&, SlotReport*, size_t, size_t&,
-                   OperationDiagnostic*);
 class Registry {
  public:
   static constexpr uint64_t kInvalidId = ~uint64_t(0);
@@ -97,11 +85,11 @@ class Registry {
   bool salt_ready() const noexcept { return salt_ready_; }
   int salt_errno() const noexcept { return salt_errno_; }
 
-  // Claim all slots or return kInvalidId without ownership. Requires salt_ready().
+  // Claim all slots or return an error without ownership. Requires salt_ready().
   // Copy system_path before publishing ownership; null means the exact empty
   // path, not a wildcard. Custom images do not use it.
-  uint64_t claim(const ImageIdentity& image, const SlotRecord* slots, size_t count,
-                 const char* system_path = nullptr);
+  Result<uint64_t> claim(const ImageIdentity& image, const SlotRecord* slots, size_t count,
+                         const char* system_path = nullptr) noexcept;
 
   /// kPrepared -> kInstalled.  No-op on a bad id or wrong state.
   void mark_installed(uint64_t id);
@@ -140,7 +128,7 @@ class Registry {
   /// Copy the installed system image's path under op_mutex. May allocate, so
   /// callers obtain this before beginning a restore or any memory operation.
   /// Custom images have no system path. Empty is an exact system name.
-  Error snapshot_path(uint64_t id, std::string& path) const;
+  Error snapshot_path(uint64_t id, OwnedText& path) const noexcept;
 
   /// Mark every live group for a custom image (matching load_bias, phdr and
   /// token) as invalidated.  Returns the number marked.
@@ -173,10 +161,10 @@ class Registry {
     bool in_use = false;
     GroupState state = GroupState::kPrepared;
     ImageIdentity image;
-    std::string system_path;
-    SmallVec<SlotRecord, 2> slots;
-    SmallVec<uintptr_t, 2> pages;
-    SmallVec<PageResidueRecord, 2> residue;
+    OwnedText system_path;
+    CheckedSmallVec<SlotRecord, 2> slots;
+    CheckedSmallVec<uintptr_t, 2> pages;
+    CheckedSmallVec<PageResidueRecord, 2> residue;
     RecoveryDiagnostic diagnostic;
     MapsCacheOwner cache;
   };
@@ -204,8 +192,8 @@ class Registry {
   void index_insert(uintptr_t addr, uint32_t record) noexcept;  ///< Capacity reserved.
   void index_erase(uintptr_t addr, uint32_t record) noexcept;
   void index_erase_record(const Record& r, uint32_t record) noexcept;
-  /// Make room for `extra` more entries at load factor <= 1/2.  May throw.
-  void index_reserve(size_t extra);
+  /// Make room for `extra` more entries at load factor <= 1/2.
+  Error index_reserve(size_t extra) noexcept;
 
   struct PageEntry {
     uintptr_t address = 0;
@@ -215,16 +203,16 @@ class Registry {
     size_t pending = 0;
   };
   size_t page_find(uintptr_t page) const noexcept;
-  void page_reserve(size_t extra);
+  Error page_reserve(size_t extra) noexcept;
   void page_insert(uintptr_t page) noexcept;
   void page_erase(uintptr_t page) noexcept;
   void unindex_pages(Record& record) noexcept;
   void update_pending(const Record& record, bool add) noexcept;
-  SmallVec<PageEntry, 16> pages_;
+  CheckedSmallVec<PageEntry, 16> pages_;
   size_t pages_used_ = 0;
-  SmallVec<Record, 8> records_;
-  SmallVec<uint32_t, 8> free_list_;
-  SmallVec<IndexEntry, 16> index_;  ///< Size is 0 or a power of two.
+  CheckedSmallVec<Record, 8> records_;
+  CheckedSmallVec<uint32_t, 8> free_list_;
+  CheckedSmallVec<IndexEntry, 16> index_;  ///< Size is 0 or a power of two.
   size_t index_used_ = 0;
   uint64_t salt_ = 0;
   bool salt_ready_ = false;

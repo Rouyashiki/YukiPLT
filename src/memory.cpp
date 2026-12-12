@@ -24,6 +24,11 @@
 #endif
 
 #include <algorithm>
+#include <limits>
+
+#if defined(YUKIPLT_REQUIRE_NO_EXCEPTIONS) && defined(__cpp_exceptions)
+#error "Scratch storage must be compiled with -fno-exceptions"
+#endif
 
 namespace yukiplt::detail {
 
@@ -307,6 +312,8 @@ Error Txn::prepare(const uintptr_t* slots, size_t slot_count, const uintptr_t* e
   if (prepared_) return Error::Make(ErrorCode::kInvalidArgument);
   if (page_size_ == 0 || (page_size_ & (page_size_ - 1)) != 0)
     return Error::Make(ErrorCode::kInvalidArgument);
+  if (extra_count > std::numeric_limits<size_t>::max() - slot_count)
+    return Error::Make(ErrorCode::kIntegerOverflow);
   if (slot_count + extra_count == 0) return Error::Make(ErrorCode::kInvalidArgument);
   if ((slot_count > 0 && slots == nullptr) || (extra_count > 0 && extra_pages == nullptr))
     return Error::Make(ErrorCode::kNullPointer);
@@ -314,10 +321,10 @@ Error Txn::prepare(const uintptr_t* slots, size_t slot_count, const uintptr_t* e
   // Slots: pointer aligned (so a slot never straddles a page and the CAS is
   // a single aligned access) and unique.
   slots_.clear();
-  slots_.reserve(slot_count);
+  if (Error e = small_vec_error(slots_.try_reserve(slot_count))) return e;
   for (size_t i = 0; i < slot_count; ++i) {
     if (slots[i] % sizeof(uintptr_t) != 0) return Error::Make(ErrorCode::kInvalidArgument);
-    slots_.push_back(slots[i]);
+    slots_.push_reserved(slots[i]);
   }
   std::sort(slots_.begin(), slots_.end());
   for (size_t i = 1; i < slots_.size(); ++i) {
@@ -325,12 +332,12 @@ Error Txn::prepare(const uintptr_t* slots, size_t slot_count, const uintptr_t* e
   }
 
   // Pages: every slot's page plus the extra pages, ascending and unique.
-  SmallVec<uintptr_t, 8> bases;
-  bases.reserve(slot_count + extra_count);
-  for (uintptr_t s : slots_) bases.push_back(page_of(s));
+  CheckedSmallVec<uintptr_t, 8> bases;
+  if (Error e = small_vec_error(bases.try_reserve(slot_count + extra_count))) return e;
+  for (uintptr_t s : slots_) bases.push_reserved(page_of(s));
   for (size_t i = 0; i < extra_count; ++i) {
     if (page_of(extra_pages[i]) != extra_pages[i]) return Error::Make(ErrorCode::kInvalidArgument);
-    bases.push_back(extra_pages[i]);
+    bases.push_reserved(extra_pages[i]);
   }
   if (extra_count != 0) std::sort(bases.begin(), bases.end());
   size_t unique = 0;
@@ -339,9 +346,13 @@ Error Txn::prepare(const uintptr_t* slots, size_t slot_count, const uintptr_t* e
   }
 
   // One pass over the memory map resolves every page.
-  SmallVec<VmaInfo, 8> vmas;
-  vmas.reserve(unique);
-  for (size_t i = 0; i < unique; ++i) vmas.push_back(VmaInfo{});
+  CheckedSmallVec<VmaInfo, 8> vmas;
+  if (Error e = small_vec_error(vmas.try_resize(unique))) return e;
+  if (Error e = small_vec_error(pages_.try_reserve(unique))) return e;
+  slot_seen_.clear();
+  if (!read_only) {
+    if (Error e = small_vec_error(slot_seen_.try_resize(slots_.size()))) return e;
+  }
   MapsCoverage coverage(bases.begin(), unique, page_size_, vmas.begin(), cause);
   if (cache_) {
     for (size_t i = 0; i < unique; ++i) {
@@ -376,17 +387,11 @@ Error Txn::prepare(const uintptr_t* slots, size_t slot_count, const uintptr_t* e
   }
 
   pages_.clear();
-  pages_.reserve(unique);
   for (size_t i = 0; i < unique; ++i) {
     Page p;
     p.base = bases[i];
     p.vma = vmas[i];
-    pages_.push_back(p);
-  }
-  slot_seen_.clear();
-  if (!read_only) {
-    slot_seen_.reserve(slots_.size());
-    for (size_t i = 0; i < slots_.size(); ++i) slot_seen_.push_back(0);
+    pages_.push_reserved(p);
   }
 
   read_only_ = read_only;

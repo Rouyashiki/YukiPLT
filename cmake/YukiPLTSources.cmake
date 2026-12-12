@@ -2,7 +2,7 @@
 # Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
 # This manifest is also usable by source-embedding hosts.
-set(YUKIPLT_SOURCES
+set(_yukiplt_implementation_sources
     "${CMAKE_CURRENT_LIST_DIR}/../src/c_metadata.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/c_metadata_rows.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/c_rules.cpp"
@@ -21,6 +21,7 @@ set(YUKIPLT_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/registry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/rules.cpp"
 )
+set(YUKIPLT_SOURCES "${_yukiplt_implementation_sources}")
 if(NOT YUKIPLT_EMBEDDED)
     list(APPEND YUKIPLT_SOURCES "${CMAKE_CURRENT_LIST_DIR}/../src/sdk_compat.cpp")
 endif()
@@ -31,14 +32,20 @@ function(yukiplt_configure_parsers)
     if(configured)
         return()
     endif()
-    set(checked_sources
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/imports.cpp"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/c_metadata_rows.cpp"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/c_store.cpp"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/elf.cpp"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/fork.cpp"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/maps_cache.cpp"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/maps_snapshot.cpp")
+    if(YUKIPLT_EMBEDDED)
+        set(checked_sources "${_yukiplt_implementation_sources}")
+    else()
+        set(checked_sources
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/memory.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/registry.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/imports.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/c_metadata_rows.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/c_store.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/elf.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/fork.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/maps_cache.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/maps_snapshot.cpp")
+    endif()
     set_property(SOURCE ${checked_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
     set_property(SOURCE ${checked_sources} APPEND PROPERTY COMPILE_DEFINITIONS YUKIPLT_REQUIRE_NO_EXCEPTIONS=1)
     if(NOT YUKIPLT_EMBEDDED)

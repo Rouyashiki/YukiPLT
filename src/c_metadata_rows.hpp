@@ -15,13 +15,13 @@
 namespace yukiplt::detail::c_objects {
 
 // Own single results inline and transfer batch storage with its allocation.
-using ImageRows = std::variant<NamedImage, std::vector<NamedImage>>;
+using ImageRows = std::variant<NamedImage, ResultRows<NamedImage>>;
 using ImportRows = std::variant<ImportSnapshot, VersionedImportSnapshot, FunctionImportSnapshot,
                                 VersionedImport, FunctionImport>;
-Error save_rows(const std::vector<RuleBinding>&, yukiplt_c_bindings*) noexcept;
+Error save_rows(const ResultRows<RuleBinding>&, yukiplt_c_bindings*) noexcept;
 Error save_rows(ImageRows&&, yukiplt_c_image_list*) noexcept;
 Error save_rows(ImportRows&&, yukiplt_c_import_snapshot*) noexcept;
-Error save_rows(std::vector<FunctionCandidate>&&, yukiplt_c_candidates*) noexcept;
+Error save_rows(ResultRows<FunctionCandidate>&&, yukiplt_c_candidates*) noexcept;
 
 template <typename T, typename Handle>
 Error save(Result<T>&& result, Handle* out) noexcept {

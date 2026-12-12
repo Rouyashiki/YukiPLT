@@ -26,7 +26,7 @@ inline int iterate_system_phdr(int (*callback)(dl_phdr_info*, size_t, void*), vo
 Result<bool> image_contains_address(const ImageView&, uintptr_t address);
 
 /// Enumerate images matching `selector`.  Same contract as find_images().
-using ImageEnumerator = Result<std::vector<NamedImage>> (*)(const ImageSelector&);
+using ImageEnumerator = Result<ResultRows<NamedImage>> (*)(const ImageSelector&);
 
 /// Validate an image filter with find_images()' rules (kInvalidArgument on a
 /// bad match kind, or a missing/ill-formed name for path/basename matching).
@@ -56,7 +56,7 @@ HookResult hook_function_imports_ex_at(const ImageView& image, const char* expec
 /// this bias/phdr/phnum, read under the linker lock.  kImageInvalidated when no
 /// such image is loaded.  Custom images (nonzero token) have no linker path and
 /// return an empty string.
-Result<std::string> system_image_path(const ImageView& image);
+Result<ResultText> system_image_path(const ImageView& image);
 
 /// One RuleSet single-slot binding to revalidate. All pointers are borrowed for
 /// this call. Both paths are required for a system image; an empty string is a

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+set(host "${CMAKE_CURRENT_LIST_DIR}/../../small_vec.cpp")
+set(implementation "${YUKIPLT_SOURCES}")
+list(APPEND YUKIPLT_SOURCES "${host}")
+yukiplt_configure_parsers()
+yukiplt_configure_elf_parser()
+
+get_source_file_property(flags "${host}" COMPILE_OPTIONS)
+get_source_file_property(defines "${host}" COMPILE_DEFINITIONS)
+if(flags OR defines)
+    message(FATAL_ERROR "The host inherited library source properties")
+endif()
+set(has_bridge OFF)
+foreach(unit IN LISTS implementation)
+    get_source_file_property(flags "${unit}" COMPILE_OPTIONS)
+    get_source_file_property(defines "${unit}" COMPILE_DEFINITIONS)
+    if(unit MATCHES "/sdk_compat[.]cpp$")
+        set(has_bridge ON)
+        if(NOT flags STREQUAL "-fexceptions")
+            message(FATAL_ERROR "Expected exception support for the SDK bridge")
+        endif()
+    endif()
+    if(YUKIPLT_EMBEDDED AND (NOT flags STREQUAL "-fno-exceptions" OR
+                            NOT defines STREQUAL "YUKIPLT_REQUIRE_NO_EXCEPTIONS=1"))
+        message(FATAL_ERROR "Embedded source missing its exception guard: ${unit}")
+    endif()
+endforeach()
+if((YUKIPLT_EMBEDDED AND has_bridge) OR (NOT YUKIPLT_EMBEDDED AND NOT has_bridge))
+    message(FATAL_ERROR "Incorrect SDK bridge selection")
+endif()

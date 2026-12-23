@@ -35,8 +35,8 @@ Error with_cache_lock(Call call) noexcept {
   return call();
 }
 
-template <class Feed>
-Error update_snapshot(detail::MapsCacheOwner& state, Feed feed) noexcept {
+template <class Populate>
+Error update_snapshot(detail::MapsCacheOwner& state, Populate populate) noexcept {
   // Existing owners keep their control block. Only the first successful import
   // needs shared ownership, and failures never publish a partially built index.
   detail::MapsCacheState staging;
@@ -47,21 +47,31 @@ Error update_snapshot(detail::MapsCacheOwner& state, Feed feed) noexcept {
   }
   auto& next = initial ? *initial : staging;
   detail::SnapshotParser parser(next);
-  static_assert(noexcept(feed(parser)));
-  if (Error e = feed(parser)) return e;
-  if (Error e = parser.finish()) return e;
+  static_assert(noexcept(populate(parser)));
+  if (Error e = populate(parser)) return e;
   if (Error e = detail::process_entry()) return e;
   if (Error e = detail::prepare_cache_update(state.get(), next)) return e;
   if (state) return state->replace_from(next);
   state = std::move(initial);
   return Error::Ok();
 }
+
+#if defined(__linux__) || defined(__ANDROID__)
+int open_maps() noexcept {
+  for (;;) {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 || errno != EINTR) return fd;
+  }
+}
+#endif
 }  // namespace
 
 Error MapsCache::import_text(const char* text, size_t length) {
   return with_cache_lock([&]() noexcept {
-    return update_snapshot(
-        state_, [&](detail::SnapshotParser& parser) noexcept { return parser.feed(text, length); });
+    return update_snapshot(state_, [&](detail::SnapshotParser& parser) noexcept {
+      if (Error e = parser.feed(text, length)) return e;
+      return parser.finish();
+    });
   });
 }
 
@@ -69,22 +79,41 @@ Error MapsCache::capture() {
 #if defined(__linux__) || defined(__ANDROID__)
   return with_cache_lock([&]() noexcept {
     // The host's stability window includes capture and publication.
-    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return Error::Sys(ErrorCode::kVmaUnavailable, errno);
     struct Close {
       int fd;
-      ~Close() { close(fd); }
-    } close_fd{fd};
-    return update_snapshot(state_, [fd](detail::SnapshotParser& parser) noexcept {
+      ~Close() {
+        if (fd >= 0) close(fd);
+      }
+    } close_fd{open_maps()};
+    if (close_fd.fd < 0) return Error::Sys(ErrorCode::kVmaUnavailable, errno);
+    return update_snapshot(state_, [&close_fd](detail::SnapshotParser& parser) noexcept {
+      constexpr size_t kMaxAttempts = 8;
       char buffer[8192];
-      for (;;) {
-        ssize_t count = read(fd, buffer, sizeof(buffer));
-        if (count < 0) {
-          if (errno == EINTR) continue;
-          return Error::Sys(ErrorCode::kVmaUnavailable, errno);
+      for (size_t attempt = 0;; ++attempt) {
+        Error error;
+        for (;;) {
+          ssize_t count = read(close_fd.fd, buffer, sizeof(buffer));
+          if (count < 0) {
+            if (errno == EINTR) continue;
+            error = Error::Sys(ErrorCode::kVmaUnavailable, errno);
+            break;
+          }
+          if (count == 0) {
+            error = parser.finish();
+            break;
+          }
+          error = parser.feed(buffer, static_cast<size_t>(count));
+          if (error) break;
         }
-        if (count == 0) return Error::Ok();
-        if (Error e = parser.feed(buffer, static_cast<size_t>(count))) return e;
+        if (!error) return Error::Ok();
+        // Concurrent VMA changes can make seq_file restart out of order; reopen
+        // and discard the partial snapshot so only one monotonic pass is published.
+        if (!parser.non_monotonic() || attempt + 1 >= kMaxAttempts) return error;
+        close(close_fd.fd);
+        close_fd.fd = -1;
+        parser.reset();
+        close_fd.fd = open_maps();
+        if (close_fd.fd < 0) return Error::Sys(ErrorCode::kVmaUnavailable, errno);
       }
     });
   });

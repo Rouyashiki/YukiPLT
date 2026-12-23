@@ -47,6 +47,17 @@ class MapsCoverage {
   /// The outcome after the last line has been fed.
   [[nodiscard]] Error finish() const noexcept;
 
+  /// True when a syntactically valid line restarted below the previous VMA end.
+  [[nodiscard]] bool non_monotonic() const noexcept { return non_monotonic_; }
+
+  /// Reset iteration state to retry a full scan after a concurrent seq_file reorder.
+  void reset() noexcept {
+    next_ = 0;
+    prev_end_ = 0;
+    failure_ = ErrorCode::kSuccess;
+    non_monotonic_ = false;
+  }
+
  private:
   void fail(ErrorCode code) noexcept {
     if (failure_ == ErrorCode::kSuccess) failure_ = code;
@@ -59,6 +70,7 @@ class MapsCoverage {
   size_t next_ = 0;
   uintptr_t prev_end_ = 0;
   ErrorCode failure_ = ErrorCode::kSuccess;
+  bool non_monotonic_ = false;
   CauseContext* cause_;
 };
 

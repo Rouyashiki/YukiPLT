@@ -57,6 +57,11 @@ class SnapshotText {
     return pending_.empty() ? Error::Ok() : sink.line(pending_.data(), pending_.size());
   }
 
+  void reset() noexcept {
+    pending_.clear();
+    bytes_ = 0;
+  }
+
  private:
   Error append(const char* text, size_t length) noexcept {
     return small_vec_error(pending_.try_append(text, length, kMaxBytes));

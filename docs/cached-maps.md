@@ -1,7 +1,9 @@
 # Cached maps and controlled fork
 
 Use `MapsCache::capture()` while the host holds a stability window over the
-relevant images and page permissions. `import_text(data, length)` accepts a full
+relevant images and page permissions. `capture()` reopens `/proc/self/maps` for
+a bounded number of passes if concurrent unrelated VMA changes disturb kernel
+`seq_file` ordering. `import_text(data, length)` accepts a full
 maps snapshot saved by the host. Both own the parsed mapping data. The host
 asserts that imported addresses belong to this process or its controlled parent
 and still describe the relevant mappings. Parsing checks structure and bounds.

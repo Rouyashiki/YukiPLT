@@ -19,10 +19,32 @@ namespace {
 thread_local int maps_source = -1, maps_descriptor = -1;
 thread_local size_t maps_chunk = 8192, maps_reads = 0, maps_error_after = ~size_t{0};
 thread_local bool maps_interrupt = false;
+thread_local const char* const* maps_sequence = nullptr;
+thread_local size_t maps_sequence_count = 0, maps_opens = 0;
+thread_local bool maps_prev_fd_open = false;
 }  // namespace
 extern "C" int __real_open(const char*, int, ...);
 extern "C" ssize_t __real_read(int, void*, size_t);
 extern "C" int __wrap_open(const char* path, int flags, ...) {
+  if (maps_sequence != nullptr && std::strcmp(path, "/proc/self/maps") == 0) {
+    if (maps_descriptor >= 0 && !(fcntl(maps_descriptor, F_GETFD) == -1 && errno == EBADF))
+      maps_prev_fd_open = true;
+    const size_t idx = maps_opens++;
+    const char* text = maps_sequence[idx < maps_sequence_count ? idx : maps_sequence_count - 1];
+    const size_t len = std::strlen(text);
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    if (write(fds[1], text, len) != static_cast<ssize_t>(len)) {
+      const int err = errno;
+      close(fds[0]);
+      close(fds[1]);
+      errno = err;
+      return -1;
+    }
+    close(fds[1]);
+    maps_descriptor = fds[0];
+    return maps_descriptor;
+  }
   if (maps_source >= 0 && std::strcmp(path, "/proc/self/maps") == 0)
     return maps_descriptor = dup(maps_source);
   mode_t mode = 0;
@@ -35,7 +57,7 @@ extern "C" int __wrap_open(const char* path, int flags, ...) {
   return __real_open(path, flags, mode);
 }
 extern "C" ssize_t __wrap_read(int fd, void* data, size_t count) {
-  if (maps_source >= 0 && fd == maps_descriptor) {
+  if ((maps_source >= 0 || maps_sequence != nullptr) && fd == maps_descriptor) {
     if (maps_interrupt) {
       maps_interrupt = false;
       errno = EINTR;
@@ -89,6 +111,76 @@ TEST(MapsReader, ChunkBoundariesTruncationErrorsAndEarlyCompletion) {
   const auto failed = run(prefix + target, 17, true, 1);
   EXPECT_EQ(failed.code, ErrorCode::kVmaUnavailable);
   EXPECT_EQ(failed.sys_errno, EIO);
+}
+
+TEST(MapsReader, RetriesOnConcurrentNonMonotonicMaps) {
+  using namespace yukiplt;
+  using namespace yukiplt::detail;
+  auto run_sequence = [](const char* const* seq, size_t seq_count, size_t chunk, VmaInfo& out) {
+    maps_source = -1;
+    maps_descriptor = -1;
+    maps_sequence = seq;
+    maps_sequence_count = seq_count;
+    maps_opens = 0;
+    maps_prev_fd_open = false;
+    maps_chunk = chunk;
+    maps_interrupt = false;
+    maps_reads = 0;
+    maps_error_after = ~size_t{0};
+    uintptr_t page = 0x3000;
+    out = {};
+    MapsCoverage coverage(&page, 1, 0x1000, &out);
+    const Error error = read_maps_into(coverage);
+    const int fd = maps_descriptor;
+    maps_sequence = nullptr;
+    maps_sequence_count = 0;
+    maps_descriptor = -1;
+    EXPECT_FALSE(maps_prev_fd_open);
+    EXPECT_GE(fd, 0);
+    EXPECT_EQ(fcntl(fd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+    return error;
+  };
+  constexpr const char* kReorder =
+      "1000-2000 r--p 00000000 00:00 0\n"
+      "1000-2500 rw-p 00000000 00:00 0\n"
+      "3000-4000 r--p 00000000 00:00 0\n";
+  constexpr const char* kStable =
+      "1000-2000 r--p 00000000 00:00 0\n"
+      "3000-4000 r--p 00000000 00:00 0\n";
+  const char* const recover_once[] = {kReorder, kStable};
+  const char* const recover_thrice[] = {kReorder, kReorder, kReorder, kStable};
+  for (size_t chunk : {size_t{7}, size_t{8192}}) {
+    VmaInfo vma{};
+    EXPECT_TRUE(run_sequence(recover_once, 2, chunk, vma).ok());
+    EXPECT_EQ(maps_opens, 2u);
+    EXPECT_EQ(vma.begin, 0x3000u);
+    EXPECT_EQ(vma.end, 0x4000u);
+    EXPECT_TRUE(vma.readable && !vma.writable && !vma.executable && !vma.shared);
+
+    EXPECT_TRUE(run_sequence(recover_thrice, 4, chunk, vma).ok());
+    EXPECT_EQ(maps_opens, 4u);
+    EXPECT_EQ(vma.begin, 0x3000u);
+    EXPECT_EQ(vma.end, 0x4000u);
+  }
+
+  const char* const always_reorder[] = {kReorder};
+  VmaInfo vma{};
+  const Error exhausted = run_sequence(always_reorder, 1, 8192, vma);
+  EXPECT_EQ(exhausted.code, ErrorCode::kVmaUnavailable);
+  EXPECT_EQ(exhausted.sys_errno, 0);
+  EXPECT_EQ(maps_opens, 8u);
+
+  const char* const malformed[] = {"\n3000-4000 r--p 00000000 00:00 0\n"};
+  const Error bad = run_sequence(malformed, 1, 8192, vma);
+  EXPECT_EQ(bad.code, ErrorCode::kVmaUnavailable);
+  EXPECT_EQ(bad.sys_errno, 0);
+  EXPECT_EQ(maps_opens, 1u);
+
+  const char* const uncovered[] = {"1000-2000 r--p 00000000 00:00 0\n"};
+  const Error missing = run_sequence(uncovered, 1, 8192, vma);
+  EXPECT_EQ(missing.code, ErrorCode::kOutOfBounds);
+  EXPECT_EQ(maps_opens, 1u);
 }
 
 namespace txn_checks {

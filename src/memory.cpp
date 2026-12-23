@@ -59,6 +59,7 @@ void MapsCoverage::feed_line(const char* line, size_t len) noexcept {
   // The kernel lists VMAs in ascending, non-overlapping order.  Anything else
   // means we are not reading what we think we are; refuse to match against it.
   if (vma.begin < prev_end_) {
+    non_monotonic_ = true;
     fail(ErrorCode::kVmaUnavailable);
     return;
   }
@@ -103,7 +104,10 @@ namespace {
 /// or the errno of the failed open/read.
 template <typename F>
 int for_each_maps_line(F&& on_line) noexcept {
-  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  int fd = -1;
+  do {
+    fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) return errno;
 
   constexpr size_t kChunk = 8192;
@@ -158,12 +162,19 @@ int for_each_maps_line(F&& on_line) noexcept {
 }  // namespace
 
 Error read_maps_into(MapsCoverage& coverage) noexcept {
-  int err = for_each_maps_line([&](const char* line, size_t len) {
-    coverage.feed_line(line, len);
-    return !coverage.done();
-  });
-  if (err != 0) return Error::Sys(ErrorCode::kVmaUnavailable, err);
-  return coverage.finish();
+  constexpr size_t kMaxAttempts = 8;
+  for (size_t attempt = 0;; ++attempt) {
+    int err = for_each_maps_line([&](const char* line, size_t len) {
+      coverage.feed_line(line, len);
+      return !coverage.done();
+    });
+    if (err != 0) return Error::Sys(ErrorCode::kVmaUnavailable, err);
+    const Error result = coverage.finish();
+    // Concurrent VMA changes can make seq_file restart out of order; reopen and
+    // rescan from offset 0 so all pages come from one monotonic pass.
+    if (!result || !coverage.non_monotonic() || attempt + 1 >= kMaxAttempts) return result;
+    coverage.reset();
+  }
 }
 
 Expected<VmaInfo, Error> probe_vma(uintptr_t addr, size_t size) {

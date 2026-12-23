@@ -44,11 +44,20 @@ class SnapshotParser {
   Error feed(const char* text, size_t length) noexcept { return text_.feed(text, length, *this); }
   Error finish() noexcept { return text_.finish(*this); }
   Error line(const char* text, size_t length) noexcept;
+  [[nodiscard]] bool non_monotonic() const noexcept { return non_monotonic_; }
+  void reset() noexcept {
+    result_.mappings.clear();
+    result_.page_size = 0;
+    text_.reset();
+    previous_ = 0;
+    non_monotonic_ = false;
+  }
 
  private:
   MapsCacheState& result_;
   SnapshotText text_;
   uintptr_t previous_ = 0;
+  bool non_monotonic_ = false;
 };
 struct MapsCacheAccess {
   static MapsCacheOwner get(const MapsCache& cache) noexcept;

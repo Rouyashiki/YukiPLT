@@ -158,9 +158,12 @@ Error SnapshotParser::line(const char* text, size_t length) noexcept {
   while (permission < length && text[permission] != ' ') ++permission;
   if (permission + 5 >= length || !valid_maps_suffix(text + permission + 5, text + length))
     return Error::Make(ErrorCode::kVmaUnavailable);
-  if (!parse_maps_line(text, length, vma) || vma.begin < previous_ ||
-      ((vma.begin | vma.end) & (result_.page_size - 1)) != 0)
+  if (!parse_maps_line(text, length, vma) || ((vma.begin | vma.end) & (result_.page_size - 1)) != 0)
     return Error::Make(ErrorCode::kVmaUnavailable);
+  if (vma.begin < previous_) {
+    non_monotonic_ = true;
+    return Error::Make(ErrorCode::kVmaUnavailable);
+  }
   if (result_.mappings.size() >= kMapsRecords ||
       result_.mappings.size() >= SnapshotText::kMaxBytes / sizeof(VmaInfo))
     return Error::Make(ErrorCode::kOutOfBounds);
